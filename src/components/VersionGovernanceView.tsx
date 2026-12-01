@@ -74,8 +74,9 @@ export const VersionGovernanceView: React.FC = () => {
       previousFields: baseOutput?.fields,
       associations,
       formats: regulatoryFormats,
+      allOutputs: configuredOutputs,
     });
-  }, [currentOutput, baseOutput, associations, regulatoryFormats]);
+  }, [currentOutput, baseOutput, associations, regulatoryFormats, configuredOutputs]);
 
   const handleDownloadJsonPackage = () => {
     const raw = exportDomainJson();
@@ -377,6 +378,7 @@ export const VersionGovernanceView: React.FC = () => {
                     {impactAnalysis?.affectedAssociations.map((assoc) => {
                       const fmt = regulatoryFormats.find((f) => f.id === assoc.formatId);
                       const isAlreadyOnCurrent =
+                        assoc.configuredOutputId === currentOutput.id &&
                         assoc.configuredOutputVersion === currentOutput.version;
 
                       return (
@@ -411,7 +413,8 @@ export const VersionGovernanceView: React.FC = () => {
                                 onClick={() =>
                                   adoptOutputVersionInAssociation(
                                     assoc.id,
-                                    currentOutput.version
+                                    currentOutput.version,
+                                    currentOutput.id
                                   )
                                 }
                                 className="px-2.5 py-1 rounded bg-[#1E4E8C] text-white text-[11px] font-semibold hover:bg-[#163A69] cursor-pointer"

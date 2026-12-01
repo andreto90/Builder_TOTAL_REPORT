@@ -168,6 +168,8 @@ export interface StructureField {
   protectionClass: PropertyProtectionClass;
   evidenceState: EvidenceSupportState;
   evidenceSourceRef: string;
+  sourceDocId?: string;
+  documentLocation?: string;
   // Family specific metadata
   xmlNodeKind?: 'Elemento' | 'Atributo';
   avroLogicalType?: string;
@@ -206,6 +208,10 @@ export interface OutputValidationRule {
   daqueContractRef?: string;
   diagnosticMessage: string;
   enabled: boolean;
+  evidenceState?: EvidenceSupportState;
+  evidenceSourceRef?: string;
+  sourceDocId?: string;
+  documentLocation?: string;
 }
 
 export interface PackageMemberRole {
@@ -223,14 +229,28 @@ export interface NormativeSourceDoc {
   id: string;
   title: string;
   issuer: string;
-  jurisdiction: 'Colombia' | 'Perú' | 'Internacional';
+  jurisdiction: string;
   versionDeclared: string;
   publicationDate: string;
   sha256: string;
   locator: string;
   kind: 'Esquema / Taxonomía' | 'Instructivo oficial' | 'Archivo de muestra' | 'Plantilla PDF';
   status: 'Vigente' | 'Nueva versión por evaluar' | 'Muestra pendiente de recepción';
+  fileName?: string;
+  sourceKind?: string;
+  normativeReference?: string;
+  registeredAt?: string;
+  registeredBy?: string;
+  hashVerificationStatus?: IntegrityHashStatus;
+  isPreloadedDemo?: boolean;
 }
+
+export type FileEncoding = 'UTF-8' | 'UTF-8 con BOM' | 'ISO-8859-1' | 'Binario';
+
+export type IntegrityHashStatus =
+  | 'SHA-256 verificado'
+  | 'SHA-256 registrado (64 hex)'
+  | 'Histórico no verificable';
 
 export interface VersionHistoryEntry {
   version: string;
@@ -275,6 +295,179 @@ export interface AttachedOutputSource {
   };
 }
 
+export interface VariantFieldOverrideRef {
+  fieldId: string;
+  technicalName: string;
+  origin: 'Heredado' | 'Modificado en variante' | 'Agregado en variante';
+  baseFieldId?: string;
+  modifiedProperties: string[];
+}
+
+export interface VariantComponentInheritanceRef {
+  component:
+    | 'Identidad y propósito'
+    | 'Serialización y archivo'
+    | 'Estructura de campos'
+    | 'Mapeo y origen de datos'
+    | 'Validaciones'
+    | 'Entrega y empaquetado';
+  mode: 'Heredado por referencia' | 'Personalizado en variante';
+  sourceOutputId: string;
+  sourceOutputVersion: string;
+  overriddenKeys: string[];
+}
+
+export interface VariantInheritanceSpec {
+  baseOutputId: string;
+  baseOutputCode: string;
+  baseOutputVersion: string;
+  baseFingerprint: string;
+  derivedAt: string;
+  lastBaseSyncAt?: string;
+  inheritedComponents: VariantComponentInheritanceRef[];
+  fieldOverrides: VariantFieldOverrideRef[];
+  normativeProtectionEnforced: boolean;
+}
+
+export type SimilarityLevel = 'Alta' | 'Media' | 'Baja';
+export type TechnicalCompatibilityStatus =
+  | 'Compatible'
+  | 'Compatible con ajustes'
+  | 'Incompatible';
+export type NormativeEquivalenceStatus =
+  | 'Equivalente (mismo organismo y formato)'
+  | 'Parcial (misma jurisdicción / distinto formato)'
+  | 'No equivalente (requiere validación normativa)'
+  | 'No aplica (salida personalizada)';
+export type ReuseOperationKind =
+  | 'use_existing'
+  | 'associate_by_reference'
+  | 'derive_variant'
+  | 'create_revision'
+  | 'duplicate_independent';
+
+export interface StructuralFieldMatchPair {
+  queryFieldName: string;
+  candidateFieldName: string;
+  matchType: 'Exacto' | 'Semántico' | 'Parcial';
+  typeCompatible: boolean;
+  lengthCompatible: boolean;
+  detail: string;
+}
+
+export interface ReuseAlternativeSummary {
+  operation: ReuseOperationKind;
+  label: string;
+  recommended: boolean;
+  disabledReason?: string;
+  consequence: string;
+}
+
+export interface StructuralSimilarityCandidate {
+  output: ConfiguredOutput;
+  outputTypeFamily: TechnicalFamily;
+  similarityScore: number;
+  similarityLevel: SimilarityLevel;
+  technicalCompatibility: TechnicalCompatibilityStatus;
+  normativeEquivalence: NormativeEquivalenceStatus;
+  dimensionScores: {
+    identityPurpose: number;
+    familySerialization: number;
+    fieldsSemantics: number;
+    typesLengthsPrecision: number;
+    orderPositionsRequired: number;
+    sectionsComposition: number;
+    validationsRestrictions: number;
+    deliveryConditions: number;
+  };
+  matchedFields: StructuralFieldMatchPair[];
+  matches: string[];
+  differences: string[];
+  restrictions: string[];
+  consumerImpactCount: number;
+  associationValidationSummary?: string;
+  sourceCompatibilitySummary?: string;
+  recommendedOperation: ReuseOperationKind;
+  operationAlternatives: ReuseAlternativeSummary[];
+  authorizationNotice: string;
+}
+
+export interface StructuralSimilarityReport {
+  evaluatedCount: number;
+  candidates: StructuralSimilarityCandidate[];
+  topRecommendation?: StructuralSimilarityCandidate;
+  summary: string;
+  semanticAnalysisMode: 'Determinista estructural' | 'Determinista + complemento TOTALiA®';
+}
+
+export interface NormativeProtectionViolation {
+  targetKind: 'field' | 'validation';
+  targetId: string;
+  targetName: string;
+  protectionClass: PropertyProtectionClass | 'Regla normativa protegida';
+  attemptedAction: 'Eliminar' | 'Modificar propiedad protegida' | 'Deshabilitar regla';
+  propertiesAffected: string[];
+  message: string;
+  requiredProcedure: string;
+}
+
+export interface NormativeProtectionCheckResult {
+  allowed: boolean;
+  enforced: boolean;
+  isRegulatoryVariant: boolean;
+  violations: NormativeProtectionViolation[];
+  summary: string;
+}
+
+export interface VariantIntegrityIssue {
+  severity: 'Bloqueante' | 'Advertencia';
+  code:
+    | 'MISSING_BASE'
+    | 'CYCLE_DETECTED'
+    | 'VERSION_MISMATCH'
+    | 'FAMILY_INCOMPATIBLE'
+    | 'NORMATIVE_VIOLATION'
+    | 'NEWER_BASE_AVAILABLE';
+  message: string;
+}
+
+export interface VariantIntegrityCheckResult {
+  isValid: boolean;
+  hasCycle: boolean;
+  hasMissingBase: boolean;
+  resolvedBase?: ConfiguredOutput;
+  newerPublishedBase?: ConfiguredOutput;
+  issues: VariantIntegrityIssue[];
+  inheritedComponentCount: number;
+  customizedComponentCount: number;
+  inheritedFieldCount: number;
+  modifiedFieldCount: number;
+  addedFieldCount: number;
+}
+
+export interface VariantBaseChangeItem {
+  id: string;
+  category: 'Campo' | 'Serialización' | 'Validación' | 'Entrega';
+  target: string;
+  basePreviousValue: string;
+  baseNewValue: string;
+  variantCurrentValue: string;
+  hasConflictWithVariantOverride: boolean;
+  detail: string;
+}
+
+export interface VariantBaseCompatibilityReport {
+  currentBaseId: string;
+  currentBaseVersion: string;
+  candidateBaseId: string;
+  candidateBaseVersion: string;
+  compatible: boolean;
+  conflictCount: number;
+  changes: VariantBaseChangeItem[];
+  preservedVariantOverrides: string[];
+  summary: string;
+}
+
 export interface ConfiguredOutput {
   id: string;
   code: string;
@@ -290,14 +483,18 @@ export interface ConfiguredOutput {
   version: string;
   status: LifecycleStatus;
   baseOutputId?: string;
+  baseOutputVersion?: string;
+  previousRevisionId?: string;
+  previousRevisionVersion?: string;
   derivationType: 'Original' | 'Revisión' | 'Variante autorizada' | 'Copia independiente';
+  variantInheritance?: VariantInheritanceSpec;
   updatedAt: string;
   fingerprint: string;
   // Etapa 2: Archivo y composición
   composition: {
     fileNamePattern: string;
     extension: string;
-    encoding: 'UTF-8' | 'UTF-8 con BOM' | 'ISO-8859-1' | 'Binario';
+    encoding: FileEncoding;
     delimiter: ';' | ',' | '|' | '\t' | 'Ancho fijo' | 'N/A';
     decimalSeparator: ',' | '.';
     includeHeader: boolean;
@@ -324,6 +521,7 @@ export interface ConfiguredOutput {
   defaultDeliveryChannelId: string;
   signatureServiceRef: string;
   encryptionPolicy: 'Sin cifrado adicional (TLS canal)' | 'PGP / KMS institucional' | 'Firma XAdES / CMS';
+  deliveryConditionsNote?: string;
   // Fuentes y versiones
   sourceDocIds: string[];
   versionHistory: VersionHistoryEntry[];
@@ -755,7 +953,10 @@ export interface ExecutionRun {
   generatedFileName: string;
   generatedFileContent: string;
   generatedMimeType: string;
+  generatedEncoding?: FileEncoding;
+  generatedByteLength?: number;
   sha256Hash: string;
+  hashVerificationStatus?: IntegrityHashStatus;
   binaryRuntimeFingerprint: string;
   configFingerprint?: string;
   isPreloadedDemo?: boolean;

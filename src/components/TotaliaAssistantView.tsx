@@ -6,11 +6,18 @@ import {
   Check,
   FileDiff,
   FileText,
-  Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import { useConfigurator } from '../context/ConfiguratorContext';
+import { applyAcceptedNormativeDiffToRevision } from '../domain/annexInterpreterTypes';
+import { classifyIntegrityHash } from '../domain/cryptoIntegrity';
 import { HelpTooltip } from './HelpTooltip';
+import {
+  NormativeAnnexImportPanel,
+  ScenarioANewNormConfirmPayload,
+  ScenarioBUpdateRevisionConfirmPayload,
+} from './NormativeAnnexImportPanel';
 import { TotalReportLogo } from './TotalReportLogo';
 
 export const TotaliaAssistantView: React.FC = () => {
@@ -18,12 +25,186 @@ export const TotaliaAssistantView: React.FC = () => {
     totaliaSuggestions,
     normativeSources,
     configuredOutputs,
+    outputTypes,
+    regulatoryFormats,
+    receivingOrganisms,
+    associations,
+    deliveryChannels,
+    activeUserRole,
     decideTotaliaSuggestion,
+    registerNormativeSourceDoc,
+    addReceivingOrganism,
+    createRegulatoryFormat,
+    editRegulatoryFormat,
+    saveConfiguredOutput,
+    createNewRevisionFromOutput,
+    deriveVariantFromOutput,
+    duplicateOutputIndependently,
     openOutputInBuilder,
+    openAssociationForOutput,
+    notify,
   } = useConfigurator();
 
+  const [showAnnexPanel, setShowAnnexPanel] = useState<boolean>(false);
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+
+  const handleConfirmScenarioA = (payload: ScenarioANewNormConfirmPayload) => {
+    const registeredDoc = registerNormativeSourceDoc(payload.normativeSourceDoc);
+    if (payload.newOrganismToRegister) {
+      addReceivingOrganism(payload.newOrganismToRegister);
+    }
+    if (payload.newFormatToRegister) {
+      createRegulatoryFormat(payload.newFormatToRegister);
+    }
+
+    const draftOutput = {
+      ...payload.applied.draft,
+      status: 'Borrador' as const,
+      sourceDocIds: Array.from(
+        new Set([...(payload.applied.draft.sourceDocIds || []), registeredDoc.id])
+      ),
+      fields: payload.applied.draft.fields.map((f) => ({
+        ...f,
+        sourceDocId: f.sourceDocId || registeredDoc.id,
+      })),
+      validationRules: payload.applied.draft.validationRules.map((r) => ({
+        ...r,
+        sourceDocId: r.sourceDocId || registeredDoc.id,
+      })),
+    };
+
+    saveConfiguredOutput(draftOutput, true);
+    setShowAnnexPanel(false);
+
+    const registeredParts: string[] = [`Documento ${registeredDoc.id}`];
+    if (payload.newOrganismToRegister) {
+      registeredParts.push(`Organismo "${payload.newOrganismToRegister.name}"`);
+    }
+    if (payload.newFormatToRegister) {
+      registeredParts.push(
+        `Formato "${payload.newFormatToRegister.code || payload.newFormatToRegister.name}"`
+      );
+    }
+    registeredParts.push(`Salida Borrador ${draftOutput.code} v${draftOutput.version}`);
+
+    notify(
+      'success',
+      `Incorporación normativa confirmada en Borrador: ${registeredParts.join(' · ')}. Continúe la revisión en el Diseñador.`
+    );
+    openOutputInBuilder(draftOutput.id, 1);
+  };
+
+  const handleConfirmScenarioB = (payload: ScenarioBUpdateRevisionConfirmPayload) => {
+    const registeredDoc = registerNormativeSourceDoc(payload.normativeSourceDoc);
+    if (payload.formatToVersionUpdate) {
+      editRegulatoryFormat(
+        payload.formatToVersionUpdate.updatedFormat,
+        true,
+        payload.formatToVersionUpdate.changeSummary
+      );
+    }
+
+    const createdRevision = createNewRevisionFromOutput(
+      payload.targetOutput.id,
+      `Actualización normativa desde "${payload.interpretation.sourceFileName}" (${payload.acceptedDiffIds.length} cambio(s) aceptados por ${activeUserRole}).`
+    );
+
+    if (!createdRevision) {
+      notify(
+        'error',
+        `No se pudo crear la revisión en Borrador a partir de ${payload.targetOutput.code}.`
+      );
+      return;
+    }
+
+    const { updatedRevision, appliedCount } = applyAcceptedNormativeDiffToRevision({
+      baseRevisionDraft: createdRevision,
+      interpretation: payload.interpretation,
+      comparison: payload.comparison,
+      acceptedDiffIds: payload.acceptedDiffIds,
+      normativeSourceDoc: registeredDoc,
+      outputTypes,
+      deliveryChannels,
+      fieldOverrides: payload.fieldOverrides,
+      validationOverrides: payload.validationOverrides,
+    });
+
+    saveConfiguredOutput(updatedRevision, true);
+    setShowAnnexPanel(false);
+
+    notify(
+      'success',
+      `Revisión ${updatedRevision.code} v${updatedRevision.version} creada en Borrador con ${appliedCount} cambio(s) aceptado(s) desde ${registeredDoc.id}. La versión v${payload.targetOutput.version} y sus asociaciones activas permanecen intactas.`
+    );
+    openOutputInBuilder(updatedRevision.id, 2);
+  };
+
+  const handleReuseExistingFromAnnex = (
+    targetOutput: (typeof configuredOutputs)[number],
+    action: 'use_existing' | 'associate_by_reference' | 'derive_variant' | 'duplicate_independent',
+    normativeSourceDoc?: (typeof normativeSources)[number]
+  ) => {
+    const registeredDoc = normativeSourceDoc
+      ? registerNormativeSourceDoc(normativeSourceDoc)
+      : undefined;
+    setShowAnnexPanel(false);
+
+    if (action === 'use_existing') {
+      notify(
+        'info',
+        `Se eligió reutilizar la configuración existente ${targetOutput.code} v${targetOutput.version} sin crear duplicados.`
+      );
+      openOutputInBuilder(targetOutput.id, 1);
+      return;
+    }
+
+    if (action === 'associate_by_reference') {
+      notify(
+        'info',
+        `Abriendo asociación por referencia para compartir ${targetOutput.code} v${targetOutput.version} sin duplicar estructura.`
+      );
+      openAssociationForOutput(targetOutput.id);
+      return;
+    }
+
+    if (action === 'derive_variant') {
+      const varCode = `${targetOutput.code}-VAR-${Date.now().toString(36).slice(-2).toUpperCase()}`;
+      const created = deriveVariantFromOutput(
+        targetOutput.id,
+        varCode,
+        `${targetOutput.name} (Variante desde anexo)`
+      );
+      if (created && registeredDoc) {
+        saveConfiguredOutput(
+          {
+            ...created,
+            sourceDocIds: Array.from(new Set([...(created.sourceDocIds || []), registeredDoc.id])),
+          },
+          true
+        );
+      }
+      if (created) openOutputInBuilder(created.id, 1);
+      return;
+    }
+
+    const copyCode = `${targetOutput.code}-COPIA-${Date.now().toString(36).slice(-2).toUpperCase()}`;
+    const copy = duplicateOutputIndependently(
+      targetOutput.id,
+      copyCode,
+      `${targetOutput.name} (Copia independiente)`
+    );
+    if (copy && registeredDoc) {
+      saveConfiguredOutput(
+        {
+          ...copy,
+          sourceDocIds: Array.from(new Set([...(copy.sourceDocIds || []), registeredDoc.id])),
+        },
+        true
+      );
+    }
+    if (copy) openOutputInBuilder(copy.id, 1);
+  };
 
   const filteredSuggestions = useMemo(() => {
     return totaliaSuggestions.filter((s) => {
@@ -64,17 +245,48 @@ export const TotaliaAssistantView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowAnnexPanel((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#1E4E8C] hover:bg-[#163A69] text-white text-xs font-semibold cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>
+              {showAnnexPanel
+                ? 'Ocultar importador de anexos'
+                : 'Importar anexo normativo (Escenario A / B)'}
+            </span>
+          </button>
           <div className="px-3 py-1.5 rounded bg-amber-50 border border-amber-200 text-xs">
-            <span className="text-amber-900 font-semibold">Pendientes de revisión: </span>
+            <span className="text-amber-900 font-semibold">Pendientes: </span>
             <span className="font-mono font-bold text-amber-950 tabular-nums">{pendingCount}</span>
           </div>
           <div className="px-3 py-1.5 rounded bg-emerald-50 border border-emerald-200 text-xs">
-            <span className="text-emerald-900 font-semibold">Aceptadas en borrador: </span>
+            <span className="text-emerald-900 font-semibold">Aceptadas: </span>
             <span className="font-mono font-bold text-emerald-950 tabular-nums">{acceptedCount}</span>
           </div>
         </div>
       </div>
+
+      {/* Expandable Normative Annex Importer for Scenario A (New Norm) and Scenario B (Norm Update) */}
+      {showAnnexPanel && (
+        <NormativeAnnexImportPanel
+          outputTypes={outputTypes}
+          regulatoryFormats={regulatoryFormats}
+          existingCodes={configuredOutputs.map((o) => o.code)}
+          responsibleUser={activeUserRole}
+          receivingOrganisms={receivingOrganisms}
+          configuredOutputs={configuredOutputs}
+          associations={associations}
+          deliveryChannels={deliveryChannels}
+          defaultScenario="auto"
+          onConfirmScenarioANewNorm={handleConfirmScenarioA}
+          onConfirmScenarioBUpdateRevision={handleConfirmScenarioB}
+          onReuseExistingOutput={handleReuseExistingFromAnnex}
+          onClose={() => setShowAnnexPanel(false)}
+        />
+      )}
 
       {/* Normative Sources & Version Comparison Bar */}
       <div className="bg-white border border-slate-200 rounded-md p-4 space-y-3">
@@ -132,7 +344,7 @@ export const TotaliaAssistantView: React.FC = () => {
         <div className="pt-2">
           <div className="text-[11px] font-bold uppercase text-slate-600 mb-2 flex items-center gap-1.5">
             <BookOpen className="w-3.5 h-3.5 text-[#1E4E8C]" />
-            Repositorio de Evidencias y Fuentes Normativas Vinculadas (Precargado)
+            Repositorio de Evidencias y Fuentes Normativas Vinculadas ({normativeSources.length})
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -166,8 +378,29 @@ export const TotaliaAssistantView: React.FC = () => {
                     <td className="py-2 px-2.5 font-mono text-[11px] text-slate-700">
                       {src.locator}
                     </td>
-                    <td className="py-2 px-2.5 font-mono text-[11px] text-slate-500">
-                      {src.sha256}
+                    <td className="py-2 px-2.5 font-mono text-[11px] text-slate-600 max-w-[260px]">
+                      {(() => {
+                        const info = classifyIntegrityHash(src.sha256, {
+                          isPreloadedDemo: src.isPreloadedDemo,
+                        });
+                        return (
+                          <div className="space-y-0.5">
+                            <div className="truncate" title={src.sha256}>
+                              {src.sha256}
+                            </div>
+                            <span
+                              title={info.detail}
+                              className={`inline-block px-1.5 py-0.2 rounded font-sans text-[10px] font-semibold ${
+                                info.isVerified
+                                  ? 'bg-emerald-100 text-emerald-900'
+                                  : 'bg-amber-100 text-amber-900'
+                              }`}
+                            >
+                              {src.hashVerificationStatus || info.label}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="py-2 px-2.5">
                       <span

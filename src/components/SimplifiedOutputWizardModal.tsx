@@ -38,6 +38,7 @@ import {
   buildAutoTechnicalName,
   buildQuickOutputDefaults,
   buildSmartStructureField,
+  findSimilarReusableOutputs,
   formatMatchesOrganism,
   getCompatibleTransmissionsForFormat,
   getSmartFieldDefaults,
@@ -50,12 +51,14 @@ import {
   normalizeSearchText,
   resolveRegulatorsForCountry,
 } from '../domain/jurisdictionsCatalog';
+import { useConfigurator } from '../context/ConfiguratorContext';
 import {
   AppliedAnnexInterpretationResult,
   NormativeAnnexInterpretation,
 } from '../domain/annexInterpreterTypes';
 import { NormativeAnnexImportPanel } from './NormativeAnnexImportPanel';
 import { SearchableSelector, SearchableSelectorOption } from './SearchableSelector';
+import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { TotalReportLogo } from './TotalReportLogo';
 
 interface SimplifiedOutputWizardModalProps {
@@ -144,6 +147,18 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     'organism'
   );
 
+  const {
+    deliveryChannels,
+    configuredOutputs,
+    associations,
+    dataContracts,
+    registerNormativeSourceDoc,
+    openOutputInBuilder,
+    openAssociationForOutput,
+    deriveVariantFromOutput,
+    duplicateOutputIndependently,
+  } = useConfigurator();
+
   // TOTALiA® Normative Annex Import State
   const [showAnnexImporter, setShowAnnexImporter] = useState<boolean>(false);
   const [appliedInterpretation, setAppliedInterpretation] =
@@ -153,6 +168,11 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     description?: string;
     composition?: Partial<ConfiguredOutput['composition']>;
     validationRules?: OutputValidationRule[];
+    defaultDeliveryChannelId?: string;
+    signatureServiceRef?: string;
+    encryptionPolicy?: ConfiguredOutput['encryptionPolicy'];
+    deliveryConditionsNote?: string;
+    sourceDocIds?: string[];
     csvParamsOverride?: Partial<CsvParameters>;
     txtParamsOverride?: Partial<TxtParameters>;
     xmlParamsOverride?: Partial<XmlParameters>;
@@ -179,6 +199,51 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
   }, [regulatorSelect, customRegulatorName, regulatorsForCountry]);
 
   const isCustomNoRegulator = effectiveRegulator === NO_REGULATOR_LABEL;
+
+  const wizardSimilarityReport = useMemo(() => {
+    if (!isOpen || configuredOutputs.length === 0) return null;
+    return findSimilarReusableOutputs({
+      query: {
+        name,
+        purpose: isCustomNoRegulator
+          ? `Salida personalizada no regulatoria: ${name}`
+          : name,
+        jurisdiction,
+        regulator: effectiveRegulator,
+        outputTypeId,
+        composition: appliedAiMeta?.composition,
+        fields,
+        validationRules: appliedAiMeta?.validationRules,
+        defaultDeliveryChannelId: appliedAiMeta?.defaultDeliveryChannelId,
+        signatureServiceRef: appliedAiMeta?.signatureServiceRef,
+        encryptionPolicy: appliedAiMeta?.encryptionPolicy,
+        dataContractId: defaultContractId,
+      },
+      configuredOutputs,
+      outputTypes,
+      transmissionTypes,
+      associations,
+      formats: regulatoryFormats,
+      dataContracts,
+      minScore: 45,
+    });
+  }, [
+    isOpen,
+    name,
+    isCustomNoRegulator,
+    jurisdiction,
+    effectiveRegulator,
+    outputTypeId,
+    appliedAiMeta,
+    fields,
+    defaultContractId,
+    configuredOutputs,
+    outputTypes,
+    transmissionTypes,
+    associations,
+    regulatoryFormats,
+    dataContracts,
+  ]);
 
   const buildInitialFieldsForMode = (
     mode: 'single' | 'five',
@@ -608,12 +673,22 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     interp: NormativeAnnexInterpretation,
     applied: AppliedAnnexInterpretationResult
   ) => {
+    const registeredDoc = applied.normativeSourceDoc
+      ? registerNormativeSourceDoc(applied.normativeSourceDoc)
+      : undefined;
     setAppliedInterpretation(interp);
     setAppliedAiMeta({
       outputCode: applied.draft.code,
       description: applied.draft.description,
       composition: applied.draft.composition,
       validationRules: applied.draft.validationRules,
+      defaultDeliveryChannelId: applied.draft.defaultDeliveryChannelId,
+      signatureServiceRef: applied.draft.signatureServiceRef,
+      encryptionPolicy: applied.draft.encryptionPolicy,
+      deliveryConditionsNote: applied.draft.deliveryConditionsNote,
+      sourceDocIds: registeredDoc
+        ? Array.from(new Set([...(applied.draft.sourceDocIds || []), registeredDoc.id]))
+        : applied.draft.sourceDocIds,
       csvParamsOverride: applied.draft.csvParamsOverride,
       txtParamsOverride: applied.draft.txtParamsOverride,
       xmlParamsOverride: applied.draft.xmlParamsOverride,
@@ -709,6 +784,14 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         ...base.composition,
         ...(appliedAiMeta.composition || {}),
       },
+      defaultDeliveryChannelId:
+        appliedAiMeta.defaultDeliveryChannelId || base.defaultDeliveryChannelId,
+      signatureServiceRef:
+        appliedAiMeta.signatureServiceRef || base.signatureServiceRef,
+      encryptionPolicy: appliedAiMeta.encryptionPolicy || base.encryptionPolicy,
+      deliveryConditionsNote:
+        appliedAiMeta.deliveryConditionsNote ?? base.deliveryConditionsNote,
+      sourceDocIds: appliedAiMeta.sourceDocIds ?? base.sourceDocIds,
       csvParamsOverride: appliedAiMeta.csvParamsOverride ?? base.csvParamsOverride,
       txtParamsOverride: appliedAiMeta.txtParamsOverride ?? base.txtParamsOverride,
       xmlParamsOverride: appliedAiMeta.xmlParamsOverride ?? base.xmlParamsOverride,
@@ -876,7 +959,39 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                   defaultChannelId={defaultChannelId}
                   fallbackJurisdiction={jurisdiction}
                   fallbackRegulator={effectiveRegulator}
+                  receivingOrganisms={receivingOrganisms}
+                  configuredOutputs={configuredOutputs}
+                  associations={associations}
+                  deliveryChannels={deliveryChannels}
+                  defaultScenario="new"
                   onApplyInterpretation={handleApplyAnnexInterpretation}
+                  onReuseExistingOutput={(out, action) => {
+                    if (action === 'use_existing') {
+                      onClose();
+                      openOutputInBuilder(out.id, 1);
+                    } else if (action === 'associate_by_reference') {
+                      onClose();
+                      openAssociationForOutput(out.id);
+                    } else if (action === 'derive_variant') {
+                      const variantCode = buildAutoOutputCode(`${out.code}-VAR`, existingCodes);
+                      const created = deriveVariantFromOutput(
+                        out.id,
+                        variantCode,
+                        `${out.name} (Variante)`
+                      );
+                      onClose();
+                      if (created) openOutputInBuilder(created.id, 1);
+                    } else if (action === 'duplicate_independent') {
+                      const copyCode = buildAutoOutputCode(`${out.code}-COPIA`, existingCodes);
+                      const created = duplicateOutputIndependently(
+                        out.id,
+                        copyCode,
+                        `${out.name} (Copia independiente)`
+                      );
+                      onClose();
+                      if (created) openOutputInBuilder(created.id, 1);
+                    }
+                  }}
                   onClose={() => setShowAnnexImporter(false)}
                 />
               )}
@@ -1088,6 +1203,44 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                   </p>
                 </div>
               </div>
+
+              {wizardSimilarityReport && wizardSimilarityReport.candidates.length > 0 && (
+                <SimilarOutputsRecommendationPanel
+                  compact
+                  maxVisible={3}
+                  title="Salidas existentes similares antes de crear una nueva definición"
+                  subtitle="Puede reutilizar una configuración existente, asociarla por referencia o derivar una variante controlada en lugar de crear una definición desde cero."
+                  report={wizardSimilarityReport}
+                  onUseExisting={(out) => {
+                    onClose();
+                    openOutputInBuilder(out.id, 1);
+                  }}
+                  onAssociateByReference={(out) => {
+                    onClose();
+                    openAssociationForOutput(out.id);
+                  }}
+                  onDeriveVariant={(out) => {
+                    const autoCode = buildAutoOutputCode(name || `${out.code}-VAR`, existingCodes);
+                    const created = deriveVariantFromOutput(
+                      out.id,
+                      autoCode,
+                      name.trim() || `${out.name} (Variante)`
+                    );
+                    onClose();
+                    if (created) openOutputInBuilder(created.id, 1);
+                  }}
+                  onDuplicateIndependent={(out) => {
+                    const autoCode = buildAutoOutputCode(name || `${out.code}-COPIA`, existingCodes);
+                    const created = duplicateOutputIndependently(
+                      out.id,
+                      autoCode,
+                      name.trim() || `${out.name} (Copia)`
+                    );
+                    onClose();
+                    if (created) openOutputInBuilder(created.id, 1);
+                  }}
+                />
+              )}
             </div>
           )}
 
@@ -1308,6 +1461,43 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                   </table>
                 </div>
               </div>
+
+              {wizardSimilarityReport && wizardSimilarityReport.candidates.length > 0 && (
+                <SimilarOutputsRecommendationPanel
+                  compact
+                  maxVisible={3}
+                  title="Coincidencias estructurales detectadas con los campos configurados"
+                  report={wizardSimilarityReport}
+                  onUseExisting={(out) => {
+                    onClose();
+                    openOutputInBuilder(out.id, 1);
+                  }}
+                  onAssociateByReference={(out) => {
+                    onClose();
+                    openAssociationForOutput(out.id);
+                  }}
+                  onDeriveVariant={(out) => {
+                    const autoCode = buildAutoOutputCode(name || `${out.code}-VAR`, existingCodes);
+                    const created = deriveVariantFromOutput(
+                      out.id,
+                      autoCode,
+                      name.trim() || `${out.name} (Variante)`
+                    );
+                    onClose();
+                    if (created) openOutputInBuilder(created.id, 1);
+                  }}
+                  onDuplicateIndependent={(out) => {
+                    const autoCode = buildAutoOutputCode(name || `${out.code}-COPIA`, existingCodes);
+                    const created = duplicateOutputIndependently(
+                      out.id,
+                      autoCode,
+                      name.trim() || `${out.name} (Copia)`
+                    );
+                    onClose();
+                    if (created) openOutputInBuilder(created.id, 1);
+                  }}
+                />
+              )}
             </div>
           )}
 

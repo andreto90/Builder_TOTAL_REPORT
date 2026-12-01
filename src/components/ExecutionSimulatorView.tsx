@@ -14,6 +14,11 @@ import {
 } from 'lucide-react';
 import { useConfigurator } from '../context/ConfiguratorContext';
 import { computeOutputReadinessMatrix } from '../domain/engine';
+import { classifyIntegrityHash } from '../domain/cryptoIntegrity';
+import {
+  buildMimeTypeWithCharset,
+  encodeTextToPhysicalBytes,
+} from '../domain/physicalEncoding';
 import { ExecutionRun } from '../domain/types';
 import { HelpTooltip } from './HelpTooltip';
 
@@ -36,9 +41,13 @@ export const ExecutionSimulatorView: React.FC = () => {
   const [selectedRunId, setSelectedRunId] = useState<string>(executionRuns[0]?.id || '');
 
   // Simulation launch controls synced with global header selectors
+  const [simMode, setSimMode] = useState<'format' | 'direct_output'>('format');
   const [simFormatId, setSimFormatId] = useState<string>('FMT-DEMO-01');
   const [simTransId, setSimTransId] = useState<string>('TX-ORDINARIO');
   const [simModality, setSimModality] = useState<'Inicial' | 'Corrección' | 'Reemplazo'>('Inicial');
+  const [simDirectOutputId, setSimDirectOutputId] = useState<string>(
+    configuredOutputs[0]?.id || 'OUT-CSV-DEMO-A'
+  );
   const [simPeriod, setSimPeriod] = useState<string>(globalPeriod);
   const [simEnv, setSimEnv] = useState<'QA' | 'Producción'>(globalEnvironment);
   const [injectZeroBalance, setInjectZeroBalance] = useState<boolean>(false);
@@ -53,6 +62,23 @@ export const ExecutionSimulatorView: React.FC = () => {
     setSimEnv(globalEnvironment);
   }, [globalEnvironment]);
 
+  useEffect(() => {
+    if (
+      configuredOutputs.length > 0 &&
+      !configuredOutputs.some((o) => o.id === simDirectOutputId)
+    ) {
+      setSimDirectOutputId(configuredOutputs[0].id);
+    }
+  }, [configuredOutputs, simDirectOutputId]);
+
+  const selectedDirectOutput = useMemo(
+    () =>
+      configuredOutputs.find((o) => o.id === simDirectOutputId) ||
+      configuredOutputs[0] ||
+      null,
+    [configuredOutputs, simDirectOutputId]
+  );
+
   const selectedRun = useMemo(
     () => executionRuns.find((r) => r.id === selectedRunId) || executionRuns[0] || null,
     [executionRuns, selectedRunId]
@@ -60,22 +86,36 @@ export const ExecutionSimulatorView: React.FC = () => {
 
   const handleRunSimulation = (e: React.FormEvent) => {
     e.preventDefault();
-    const created = executeSimulatedRun({
-      formatId: simFormatId,
-      transmissionTypeId: simTransId,
-      modality: simModality,
-      cutoffPeriod: simPeriod,
-      environment: simEnv,
-      injectZeroBalanceError: injectZeroBalance,
-      injectOverflowError: injectOverflow,
-    });
+    const created =
+      simMode === 'direct_output'
+        ? executeSimulatedRun({
+            configuredOutputId: selectedDirectOutput?.id || simDirectOutputId,
+            configuredOutputVersion: selectedDirectOutput?.version,
+            cutoffPeriod: simPeriod,
+            environment: simEnv,
+            injectZeroBalanceError: injectZeroBalance,
+            injectOverflowError: injectOverflow,
+          })
+        : executeSimulatedRun({
+            formatId: simFormatId,
+            transmissionTypeId: simTransId,
+            modality: simModality,
+            cutoffPeriod: simPeriod,
+            environment: simEnv,
+            injectZeroBalanceError: injectZeroBalance,
+            injectOverflowError: injectOverflow,
+          });
     if (created) {
       setSelectedRunId(created.id);
     }
   };
 
   const handleDownloadGeneratedFile = (run: ExecutionRun) => {
-    const blob = new Blob([run.generatedFileContent], { type: run.generatedMimeType });
+    const runOutput = configuredOutputs.find((o) => o.id === run.configuredOutputId);
+    const encoding = run.generatedEncoding || runOutput?.composition.encoding || 'UTF-8';
+    const encoded = encodeTextToPhysicalBytes(run.generatedFileContent, encoding);
+    const mimeType = buildMimeTypeWithCharset(run.generatedMimeType, encoding);
+    const blob = new Blob([encoded.bytes.slice()], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -119,102 +159,203 @@ export const ExecutionSimulatorView: React.FC = () => {
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2 pb-2.5 border-b border-slate-200">
           <div>
             <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <span>Ejecutar prueba de generación por formato</span>
+              <span>
+                {simMode === 'format'
+                  ? 'Ejecutar prueba de generación por formato y asociación activa'
+                  : 'Ejecutar salida personalizada o prueba controlada directa'}
+              </span>
               <HelpTooltip
-                title="Resolución automática por asociación vigente"
-                description="Al ejecutar la prueba, el motor resuelve la asociación activa para el formato, tipo de transmisión, modalidad, ambiente y periodo seleccionados, aplica las reglas DAQUE y genera el artefacto."
+                title="Dos modos de ejecución sin mezclar contextos"
+                description="• Por formato y asociación activa: Resuelve la asociación activa única del formato regulatorio y aplica su perfil DAQUE. • Por salida personalizada o prueba controlada: Ejecuta directamente la salida configurada con su estructura, reglas y origen propios sin exigir ni asignar un formato regulatorio ficticio."
               />
             </h2>
             <p className="text-xs text-slate-600">
-              Seleccione el formato regulatorio, tipo de transmisión y ambiente para validar los datos y generar la salida asociada.
+              {simMode === 'format'
+                ? 'Seleccione el formato regulatorio, tipo de transmisión y ambiente para validar los datos y generar la salida asociada.'
+                : 'Ejecute salidas personalizadas (sin formato regulatorio asociado) o pruebas controladas de borradores utilizando exclusivamente su propia definición y reglas.'}
             </p>
           </div>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-[#1E4E8C] text-white text-xs font-bold hover:bg-[#163A69] transition-colors cursor-pointer shrink-0"
-          >
-            <Play className="w-3.5 h-3.5" />
-            Ejecutar prueba y generar salida
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div
+              role="group"
+              aria-label="Modo de ejecución en simulador"
+              className="inline-flex rounded border border-slate-300 bg-slate-100 p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => setSimMode('format')}
+                className={`px-2.5 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                  simMode === 'format'
+                    ? 'bg-[#0F1F38] text-white'
+                    : 'text-slate-700 hover:text-slate-900'
+                }`}
+              >
+                Por formato regulatorio
+              </button>
+              <button
+                type="button"
+                onClick={() => setSimMode('direct_output')}
+                className={`px-2.5 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                  simMode === 'direct_output'
+                    ? 'bg-[#0F1F38] text-white'
+                    : 'text-slate-700 hover:text-slate-900'
+                }`}
+              >
+                Salida personalizada / Prueba directa
+              </button>
+            </div>
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-[#1E4E8C] text-white text-xs font-bold hover:bg-[#163A69] transition-colors cursor-pointer shrink-0"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {simMode === 'format'
+                ? 'Ejecutar prueba y generar salida'
+                : 'Ejecutar salida directa'}
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">
-              Formato Regulatorio
-            </label>
-            <select
-              aria-label="Formato Regulatorio Ejecución"
-              value={simFormatId}
-              onChange={(e) => setSimFormatId(e.target.value)}
-              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
-            >
-              {regulatoryFormats.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.code} — {f.name}
-                </option>
-              ))}
-            </select>
-          </div>
+        {simMode === 'format' ? (
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Formato Regulatorio
+              </label>
+              <select
+                aria-label="Formato Regulatorio Ejecución"
+                value={simFormatId}
+                onChange={(e) => setSimFormatId(e.target.value)}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
+              >
+                {regulatoryFormats.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.code} — {f.name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">
-              Tipo de Transmisión
-            </label>
-            <select
-              aria-label="Tipo de Transmisión Ejecución"
-              value={simTransId}
-              onChange={(e) => setSimTransId(e.target.value)}
-              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
-            >
-              {transmissionTypes.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.code} · {t.name}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Tipo de Transmisión
+              </label>
+              <select
+                aria-label="Tipo de Transmisión Ejecución"
+                value={simTransId}
+                onChange={(e) => setSimTransId(e.target.value)}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
+              >
+                {transmissionTypes.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.code} · {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">Modalidad</label>
-            <select
-              aria-label="Modalidad Ejecución"
-              value={simModality}
-              onChange={(e) =>
-                setSimModality(e.target.value as 'Inicial' | 'Corrección' | 'Reemplazo')
-              }
-              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
-            >
-              <option value="Inicial">Inicial</option>
-              <option value="Corrección">Corrección</option>
-              <option value="Reemplazo">Reemplazo</option>
-            </select>
-          </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Modalidad</label>
+              <select
+                aria-label="Modalidad Ejecución"
+                value={simModality}
+                onChange={(e) =>
+                  setSimModality(e.target.value as 'Inicial' | 'Corrección' | 'Reemplazo')
+                }
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
+              >
+                <option value="Inicial">Inicial</option>
+                <option value="Corrección">Corrección</option>
+                <option value="Reemplazo">Reemplazo</option>
+              </select>
+            </div>
 
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">Ambiente</label>
-            <select
-              aria-label="Ambiente Ejecución"
-              value={simEnv}
-              onChange={(e) => setSimEnv(e.target.value as 'QA' | 'Producción')}
-              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
-            >
-              <option value="QA">QA</option>
-              <option value="Producción">Producción</option>
-            </select>
-          </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Ambiente</label>
+              <select
+                aria-label="Ambiente Ejecución"
+                value={simEnv}
+                onChange={(e) => setSimEnv(e.target.value as 'QA' | 'Producción')}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
+              >
+                <option value="QA">QA</option>
+                <option value="Producción">Producción</option>
+              </select>
+            </div>
 
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">Periodo de Corte</label>
-            <input
-              type="text"
-              aria-label="Periodo de Corte Ejecución"
-              value={simPeriod}
-              onChange={(e) => setSimPeriod(e.target.value)}
-              className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono tabular-nums bg-white text-slate-900"
-            />
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Periodo de Corte</label>
+              <input
+                type="text"
+                aria-label="Periodo de Corte Ejecución"
+                value={simPeriod}
+                onChange={(e) => setSimPeriod(e.target.value)}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono tabular-nums bg-white text-slate-900"
+              />
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+            <div className="md:col-span-6">
+              <label className="block font-semibold text-slate-700 mb-1">
+                Salida Configurada / Personalizada
+              </label>
+              <select
+                aria-label="Salida Configurada Ejecución Directa"
+                value={simDirectOutputId}
+                onChange={(e) => setSimDirectOutputId(e.target.value)}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono bg-white text-slate-900"
+              >
+                {configuredOutputs.map((o) => {
+                  const ot = outputTypes.find((t) => t.id === o.outputTypeId);
+                  return (
+                    <option key={o.id} value={o.id}>
+                      [{ot?.family}] {o.code} (v{o.version}) — {o.name} [{o.status}] ·{' '}
+                      {o.regulator}
+                    </option>
+                  );
+                })}
+              </select>
+              {selectedDirectOutput && (
+                <div className="mt-1 text-[11px] text-slate-600 flex flex-wrap items-center gap-2">
+                  <span>
+                    Contexto: <strong>{selectedDirectOutput.regulator}</strong>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Reglas propias: <strong>{selectedDirectOutput.validationRules.length}</strong>
+                  </span>
+                  <span>·</span>
+                  <span>Sin asignación de formato ni perfil DAQUE externo</span>
+                </div>
+              )}
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block font-semibold text-slate-700 mb-1">Ambiente</label>
+              <select
+                aria-label="Ambiente Ejecución Directa"
+                value={simEnv}
+                onChange={(e) => setSimEnv(e.target.value as 'QA' | 'Producción')}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
+              >
+                <option value="QA">QA</option>
+                <option value="Producción">Producción</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block font-semibold text-slate-700 mb-1">Periodo de Corte</label>
+              <input
+                type="text"
+                aria-label="Periodo de Corte Ejecución Directa"
+                value={simPeriod}
+                onChange={(e) => setSimPeriod(e.target.value)}
+                className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono tabular-nums bg-white text-slate-900"
+              />
+            </div>
+          </div>
+        )}
 
         {/* Negative Test Scenario Toggles */}
         <div className="flex flex-wrap items-center gap-4 pt-2 text-xs text-slate-700">
@@ -279,7 +420,7 @@ export const ExecutionSimulatorView: React.FC = () => {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                      {run.runCode} · {fmt?.code}
+                      {run.runCode} · {fmt?.code || 'Salida personalizada / Directa'}
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -555,7 +696,7 @@ export const ExecutionSimulatorView: React.FC = () => {
                           Formato Regulatorio
                         </div>
                         <div className="font-bold text-slate-900 mt-0.5">
-                          {fmt?.code}
+                          {fmt?.code || 'Sin formato regulatorio (Salida directa)'}
                         </div>
                       </div>
                       <div className="p-2.5 rounded border border-slate-200 bg-slate-50">
@@ -571,7 +712,7 @@ export const ExecutionSimulatorView: React.FC = () => {
                           Reglas del Formato
                         </div>
                         <div className="font-mono font-bold text-indigo-900 mt-0.5 tabular-nums">
-                          {daque?.code}
+                          {daque?.code || 'N/A (Reglas propias de la salida)'}
                         </div>
                       </div>
                       <div className="p-2.5 rounded border border-slate-200 bg-slate-50">
@@ -579,7 +720,7 @@ export const ExecutionSimulatorView: React.FC = () => {
                           Canal de Entrega (Ref.)
                         </div>
                         <div className="font-semibold text-slate-900 mt-0.5 truncate">
-                          {chn?.name}
+                          {chn?.name || 'Descarga directa'}
                         </div>
                       </div>
                     </div>
@@ -676,17 +817,47 @@ export const ExecutionSimulatorView: React.FC = () => {
                     </div>
 
                     {/* Collapsible Advanced Audit Details */}
-                    <details className="text-xs text-slate-600 pt-1">
-                      <summary className="cursor-pointer font-semibold text-slate-700 inline-flex items-center gap-1">
-                        <span>Ver detalles técnicos de auditoría (Snapshot y Hash)</span>
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      </summary>
-                      <div className="mt-2 p-2.5 rounded bg-slate-100 font-mono text-[11px] space-y-1">
-                        <div>Snapshot de datos: {selectedRun.snapshotId}</div>
-                        <div>Suma de verificación (SHA-256): {selectedRun.sha256Hash}</div>
-                        <div>Versión de motor: {selectedRun.binaryRuntimeFingerprint}</div>
-                      </div>
-                    </details>
+                    {(() => {
+                      const hashInfo = classifyIntegrityHash(selectedRun.sha256Hash, {
+                        isPreloadedDemo: selectedRun.isPreloadedDemo,
+                        hasVerifiableBytes:
+                          !selectedRun.isPreloadedDemo &&
+                          Boolean(selectedRun.generatedFileContent),
+                      });
+                      return (
+                        <details className="text-xs text-slate-600 pt-1">
+                          <summary className="cursor-pointer font-semibold text-slate-700 inline-flex items-center gap-1">
+                            <span>Ver detalles técnicos de auditoría (Snapshot y Hash)</span>
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          </summary>
+                          <div className="mt-2 p-2.5 rounded bg-slate-100 font-mono text-[11px] space-y-1 break-all">
+                            <div>Snapshot de datos: {selectedRun.snapshotId}</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>Suma de verificación (SHA-256): {selectedRun.sha256Hash}</span>
+                              <span
+                                title={hashInfo.detail}
+                                className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-semibold ${
+                                  hashInfo.isVerified
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {selectedRun.hashVerificationStatus || hashInfo.label}
+                              </span>
+                            </div>
+                            {selectedRun.generatedEncoding && (
+                              <div>
+                                Codificación física: {selectedRun.generatedEncoding}
+                                {typeof selectedRun.generatedByteLength === 'number'
+                                  ? ` · ${selectedRun.generatedByteLength} bytes`
+                                  : ''}
+                              </div>
+                            )}
+                            <div>Versión de motor: {selectedRun.binaryRuntimeFingerprint}</div>
+                          </div>
+                        </details>
+                      );
+                    })()}
                   </div>
 
                   {/* Findings Table by Validation Layer */}
@@ -700,7 +871,9 @@ export const ExecutionSimulatorView: React.FC = () => {
                       <div className="p-3 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex items-center gap-2">
                         <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
                         <span>
-                          Validación exitosa sin errores ni advertencias. El archivo cumple tanto las reglas del formato ({daque?.code}) como la estructura y validaciones de la salida ({out?.code}).
+                          {daque
+                            ? `Validación exitosa sin errores ni advertencias. El archivo cumple tanto las reglas del formato (${daque.code}) como la estructura y validaciones de la salida (${out?.code}).`
+                            : `Validación exitosa sin errores ni advertencias. El archivo cumple la estructura y las reglas de validación propias de la salida (${out?.code}).`}
                         </span>
                       </div>
                     ) : (

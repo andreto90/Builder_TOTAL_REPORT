@@ -1,25 +1,84 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
+  Building2,
   CheckCircle2,
   FileCheck2,
+  FileDiff,
   FileSpreadsheet,
   FileText,
+  GitBranch,
   Image as ImageIcon,
+  Layers,
   Loader2,
+  Package,
   RefreshCw,
+  ShieldCheck,
   Upload,
   X,
 } from 'lucide-react';
 import {
   ACCEPTED_ANNEX_INPUT_ATTR,
   AppliedAnnexInterpretationResult,
+  EvidenceClassificationLevel,
+  GranularAnnexSelection,
   NormativeAnnexInterpretation,
+  NormativeComparisonReport,
+  NormativeFieldOverride,
+  NormativeValidationOverride,
   buildConfiguredOutputFromInterpretation,
+  compareInterpretationWithExistingOutput,
+  createNormativeSourceDocFromInterpretation,
+  inferEvidenceLevel,
+  matchCatalogFormatsForInterpretation,
+  resolveCanonicalCountry,
   validateAnnexUploadFile,
 } from '../domain/annexInterpreterTypes';
-import { OutputType, RegulatoryFormat } from '../domain/types';
+import {
+  analyzeVersionImpact,
+  checkFormatDuplicateCandidates,
+  findSimilarReusableOutputs,
+} from '../domain/engine';
+import {
+  AMERICAS_AND_EUROPE_COUNTRIES,
+  normalizeSearchText,
+} from '../domain/jurisdictionsCatalog';
+import {
+  ConfiguredOutput,
+  DeliveryChannel,
+  FormatOutputAssociation,
+  NormativeSourceDoc,
+  OutputType,
+  ReceivingOrganismDefinition,
+  RegulatoryFormat,
+} from '../domain/types';
+import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { TotaliaBrandLockup } from './TotalReportLogo';
+
+export interface ScenarioANewNormConfirmPayload {
+  interpretation: NormativeAnnexInterpretation;
+  applied: AppliedAnnexInterpretationResult;
+  normativeSourceDoc: NormativeSourceDoc;
+  newOrganismToRegister?: ReceivingOrganismDefinition;
+  newFormatToRegister?: RegulatoryFormat;
+  existingFormatIdToLink?: string;
+}
+
+export interface ScenarioBUpdateRevisionConfirmPayload {
+  interpretation: NormativeAnnexInterpretation;
+  normativeSourceDoc: NormativeSourceDoc;
+  targetOutput: ConfiguredOutput;
+  comparison: NormativeComparisonReport;
+  acceptedDiffIds: string[];
+  fieldOverrides: Record<number, NormativeFieldOverride>;
+  validationOverrides: Record<number, NormativeValidationOverride>;
+  formatToVersionUpdate?: {
+    existingFormat: RegulatoryFormat;
+    updatedFormat: RegulatoryFormat;
+    changeSummary: string;
+  };
+}
 
 interface NormativeAnnexImportPanelProps {
   outputTypes: OutputType[];
@@ -30,9 +89,25 @@ interface NormativeAnnexImportPanelProps {
   defaultChannelId?: string;
   fallbackJurisdiction?: string;
   fallbackRegulator?: string;
-  onApplyInterpretation: (
+  // Extended Incremento 2 repositories & callbacks (optional for backward compatibility)
+  receivingOrganisms?: ReceivingOrganismDefinition[];
+  configuredOutputs?: ConfiguredOutput[];
+  associations?: FormatOutputAssociation[];
+  deliveryChannels?: DeliveryChannel[];
+  defaultScenario?: 'auto' | 'new' | 'update';
+  targetExistingOutputId?: string;
+  onApplyInterpretation?: (
     interpretation: NormativeAnnexInterpretation,
     applied: AppliedAnnexInterpretationResult
+  ) => void;
+  onConfirmScenarioANewNorm?: (payload: ScenarioANewNormConfirmPayload) => void;
+  onConfirmScenarioBUpdateRevision?: (
+    payload: ScenarioBUpdateRevisionConfirmPayload
+  ) => void;
+  onReuseExistingOutput?: (
+    output: ConfiguredOutput,
+    action: 'use_existing' | 'associate_by_reference' | 'derive_variant' | 'duplicate_independent',
+    normativeSourceDoc?: NormativeSourceDoc
   ) => void;
   onClose?: () => void;
   compact?: boolean;
@@ -52,6 +127,22 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+function EvidenceBadge({ level }: { level: EvidenceClassificationLevel }) {
+  const styles: Record<EvidenceClassificationLevel, string> = {
+    Explícito: 'bg-emerald-100 text-emerald-900 border-emerald-200',
+    Inferido: 'bg-blue-100 text-blue-900 border-blue-200',
+    Contradictorio: 'bg-rose-100 text-rose-900 border-rose-200',
+    Pendiente: 'bg-amber-100 text-amber-900 border-amber-200',
+  };
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold ${styles[level]}`}
+    >
+      {level}
+    </span>
+  );
+}
+
 export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps> = ({
   outputTypes,
   regulatoryFormats,
@@ -61,7 +152,16 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   defaultChannelId,
   fallbackJurisdiction,
   fallbackRegulator,
+  receivingOrganisms = [],
+  configuredOutputs = [],
+  associations = [],
+  deliveryChannels = [],
+  defaultScenario = 'auto',
+  targetExistingOutputId,
   onApplyInterpretation,
+  onConfirmScenarioANewNorm,
+  onConfirmScenarioBUpdateRevision,
+  onReuseExistingOutput,
   onClose,
   compact = false,
 }) => {
@@ -74,8 +174,250 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   const [interpretation, setInterpretation] =
     useState<NormativeAnnexInterpretation | null>(null);
 
-  const previewApplied = useMemo(() => {
+  // Scenario selection: A = Incorporación nueva normatividad, B = Actualización existente
+  const [scenarioMode, setScenarioMode] = useState<'new' | 'update'>(
+    defaultScenario === 'update' ? 'update' : 'new'
+  );
+  const [activeTab, setActiveTab] = useState<
+    'diffs' | 'fields' | 'validations' | 'delivery' | 'uninterpreted'
+  >('fields');
+
+  // Human-editable metadata for confirmation
+  const [metaCountry, setMetaCountry] = useState<string>(fallbackJurisdiction || 'Colombia');
+  const [metaRegulator, setMetaRegulator] = useState<string>('');
+  const [metaRegulatorShort, setMetaRegulatorShort] = useState<string>('');
+  const [metaFormatCode, setMetaFormatCode] = useState<string>('');
+  const [metaFormatName, setMetaFormatName] = useState<string>('');
+  const [metaPeriodicity, setMetaPeriodicity] = useState<string>('Mensual');
+  const [metaModality, setMetaModality] = useState<'Periódico' | 'Por evento'>('Periódico');
+  const [metaEntityTypesText, setMetaEntityTypesText] = useState<string>('');
+  const [metaDocVersion, setMetaDocVersion] = useState<string>('v1.0');
+  const [metaPubDate, setMetaPubDate] = useState<string>(
+    new Date().toISOString().slice(0, 10)
+  );
+  const [metaOutputName, setMetaOutputName] = useState<string>('');
+  const [metaOutputCode, setMetaOutputCode] = useState<string>('');
+  const [metaFileNamePattern, setMetaFileNamePattern] = useState<string>('');
+
+  // Scenario A explicit human confirmation toggles
+  const [confirmRegisterOrganism, setConfirmRegisterOrganism] = useState<boolean>(true);
+  const [confirmRegisterFormat, setConfirmRegisterFormat] = useState<boolean>(true);
+
+  // Scenario B target selection
+  const [selectedTargetOutputId, setSelectedTargetOutputId] = useState<string>(
+    targetExistingOutputId || ''
+  );
+  const [selectedTargetFormatId, setSelectedTargetFormatId] = useState<string>('');
+  const [confirmVersionUpdateFormat, setConfirmVersionUpdateFormat] = useState<boolean>(false);
+
+  // Granular selection state (fields, validations, delivery, and Scenario B diffs)
+  const [acceptedFieldIndices, setAcceptedFieldIndices] = useState<number[]>([]);
+  const [acceptedValidationIndices, setAcceptedValidationIndices] = useState<number[]>([]);
+  const [fieldOverrides, setFieldOverrides] = useState<
+    Record<number, NormativeFieldOverride>
+  >({});
+  const [validationOverrides, setValidationOverrides] = useState<
+    Record<number, NormativeValidationOverride>
+  >({});
+  const [applyDeliveryRequirements, setApplyDeliveryRequirements] = useState<boolean>(true);
+  const [acceptedDiffIds, setAcceptedDiffIds] = useState<string[]>([]);
+
+  const supportsScenarioB =
+    configuredOutputs.length > 0 && Boolean(onConfirmScenarioBUpdateRevision);
+
+  // Initialize editable state when a new interpretation arrives
+  useEffect(() => {
+    if (!interpretation) return;
+    const meta = interpretation.detectedDocumentMeta;
+    const cfg = interpretation.suggestedOutputConfig;
+    const resolvedCountry =
+      resolveCanonicalCountry(meta.country) || fallbackJurisdiction || 'Colombia';
+
+    setMetaCountry(resolvedCountry);
+    setMetaRegulator(meta.regulatorShortOrName || fallbackRegulator || '');
+    const inferredShort = (meta.regulatorShortOrName || '')
+      .split(/\s+/)[0]
+      .replace(/[^A-Za-z0-9]/g, '')
+      .slice(0, 12)
+      .toUpperCase();
+    setMetaRegulatorShort(inferredShort || 'ORG');
+    setMetaFormatCode(meta.formatCode || '');
+    setMetaFormatName(meta.formatName || cfg.outputName || '');
+    setMetaPeriodicity(
+      meta.periodicity && meta.periodicity !== 'No especificado'
+        ? meta.periodicity
+        : 'Mensual'
+    );
+    setMetaModality(
+      meta.reportingModality === 'Por evento' ? 'Por evento' : 'Periódico'
+    );
+    setMetaEntityTypesText((meta.applicableEntityTypes || []).join(', '));
+    setMetaDocVersion(
+      meta.documentVersion || meta.normativeReference || 'v1.0'
+    );
+    setMetaPubDate(
+      meta.publicationDate || new Date().toISOString().slice(0, 10)
+    );
+    setMetaOutputName(cfg.outputName || meta.formatName || '');
+    setMetaOutputCode(cfg.outputCode || '');
+    setMetaFileNamePattern(cfg.fileNamePattern || '');
+
+    setAcceptedFieldIndices(interpretation.suggestedFields.map((_, idx) => idx));
+    setAcceptedValidationIndices(
+      interpretation.suggestedValidations.map((_, idx) => idx)
+    );
+    setFieldOverrides({});
+    setValidationOverrides({});
+    setApplyDeliveryRequirements(Boolean(interpretation.deliveryRequirements));
+
+    // Auto-detect matches in catalog & existing outputs
+    const matchedFmts = matchCatalogFormatsForInterpretation(
+      interpretation,
+      regulatoryFormats,
+      resolvedCountry
+    );
+    const bestFmt = matchedFmts[0];
+    setSelectedTargetFormatId(bestFmt?.id || '');
+
+    // Find best existing ConfiguredOutput for Scenario B
+    let candidateOutput: ConfiguredOutput | undefined;
+    if (targetExistingOutputId) {
+      candidateOutput = configuredOutputs.find((o) => o.id === targetExistingOutputId);
+    }
+    if (!candidateOutput && bestFmt) {
+      const assocForFmt = associations.find((a) => a.formatId === bestFmt.id);
+      if (assocForFmt) {
+        candidateOutput = configuredOutputs.find(
+          (o) => o.id === assocForFmt.configuredOutputId
+        );
+      }
+    }
+    if (!candidateOutput && meta.formatCode) {
+      const normCode = normalizeSearchText(meta.formatCode);
+      candidateOutput = configuredOutputs.find(
+        (o) =>
+          normalizeSearchText(o.code).includes(normCode) ||
+          normalizeSearchText(o.name).includes(normCode)
+      );
+    }
+
+    if (candidateOutput) {
+      setSelectedTargetOutputId(candidateOutput.id);
+    } else if (configuredOutputs.length > 0 && !selectedTargetOutputId) {
+      setSelectedTargetOutputId(configuredOutputs[0].id);
+    }
+
+    const shouldDefaultUpdate =
+      supportsScenarioB &&
+      (defaultScenario === 'update' ||
+        (defaultScenario === 'auto' && Boolean(bestFmt && candidateOutput)));
+
+    setScenarioMode(shouldDefaultUpdate ? 'update' : 'new');
+    setActiveTab(shouldDefaultUpdate ? 'diffs' : 'fields');
+    setConfirmVersionUpdateFormat(Boolean(bestFmt));
+  }, [interpretation]);
+
+  // Check if organism already exists in catalog (receivingOrganisms or built-in jurisdictionsCatalog)
+  const organismExistsInCatalog = useMemo(() => {
+    const normReg = normalizeSearchText(metaRegulator);
+    if (!normReg) return true;
+    const inCustomOrSeed = receivingOrganisms.some((o) => {
+      const sameCountry =
+        !metaCountry || normalizeSearchText(o.country) === normalizeSearchText(metaCountry);
+      if (!sameCountry) return false;
+      return (
+        normalizeSearchText(o.name) === normReg ||
+        normalizeSearchText(o.shortName) === normReg ||
+        normalizeSearchText(o.code) === normReg ||
+        normalizeSearchText(o.name).includes(normReg) ||
+        normReg.includes(normalizeSearchText(o.shortName))
+      );
+    });
+    if (inCustomOrSeed) return true;
+
+    const jurEntry = AMERICAS_AND_EUROPE_COUNTRIES.find(
+      (c) => normalizeSearchText(c.country) === normalizeSearchText(metaCountry)
+    );
+    if (jurEntry) {
+      return jurEntry.regulators.some(
+        (r) =>
+          normalizeSearchText(r.name) === normReg ||
+          normalizeSearchText(r.shortName) === normReg
+      );
+    }
+    return false;
+  }, [metaCountry, metaRegulator, receivingOrganisms]);
+
+  // Live duplicate check against regulatory catalog
+  const duplicateCheck = useMemo(() => {
+    if (!interpretation) {
+      return { hasExactDuplicate: false, hasWarningCandidates: false, duplicates: [] };
+    }
+    return checkFormatDuplicateCandidates(regulatoryFormats, {
+      jurisdiction: metaCountry,
+      regulator: metaRegulator,
+      code: metaFormatCode,
+      name: metaFormatName,
+    });
+  }, [
+    interpretation,
+    regulatoryFormats,
+    metaCountry,
+    metaRegulator,
+    metaFormatCode,
+    metaFormatName,
+  ]);
+
+  const normativeSourceDoc = useMemo(() => {
     if (!interpretation) return null;
+    return createNormativeSourceDocFromInterpretation(interpretation, {
+      title: interpretation.detectedDocumentMeta.documentTitle || interpretation.sourceFileName,
+      issuer: metaRegulator || interpretation.detectedDocumentMeta.regulatorShortOrName,
+      jurisdiction: metaCountry,
+      versionDeclared: metaDocVersion,
+      publicationDate: metaPubDate,
+      status: scenarioMode === 'update' ? 'Nueva versión por evaluar' : 'Vigente',
+      registeredBy: responsibleUser,
+    });
+  }, [
+    interpretation,
+    metaRegulator,
+    metaCountry,
+    metaDocVersion,
+    metaPubDate,
+    scenarioMode,
+    responsibleUser,
+  ]);
+
+  const granularSelection: GranularAnnexSelection = useMemo(
+    () => ({
+      acceptedFieldIndices,
+      acceptedValidationIndices,
+      fieldOverrides,
+      validationOverrides,
+      applyDeliveryRequirements,
+      overrideCountry: metaCountry,
+      overrideRegulator: metaRegulator,
+      overrideOutputName: metaOutputName,
+      overrideOutputCode: metaOutputCode,
+      overrideFileNamePattern: metaFileNamePattern,
+    }),
+    [
+      acceptedFieldIndices,
+      acceptedValidationIndices,
+      fieldOverrides,
+      validationOverrides,
+      applyDeliveryRequirements,
+      metaCountry,
+      metaRegulator,
+      metaOutputName,
+      metaOutputCode,
+      metaFileNamePattern,
+    ]
+  );
+
+  const previewApplied = useMemo(() => {
+    if (!interpretation || !normativeSourceDoc) return null;
     return buildConfiguredOutputFromInterpretation({
       interpretation,
       outputTypes,
@@ -86,9 +428,13 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
       defaultChannelId,
       fallbackJurisdiction,
       fallbackRegulator,
+      normativeSourceDoc,
+      deliveryChannels,
+      selection: granularSelection,
     });
   }, [
     interpretation,
+    normativeSourceDoc,
     outputTypes,
     regulatoryFormats,
     existingCodes,
@@ -97,7 +443,83 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     defaultChannelId,
     fallbackJurisdiction,
     fallbackRegulator,
+    deliveryChannels,
+    granularSelection,
   ]);
+
+  // Pre-creation structural similarity analysis against existing configuredOutputs (Incremento 3)
+  const structuralSimilarityReport = useMemo(() => {
+    if (!interpretation || !previewApplied || configuredOutputs.length === 0) return null;
+    const draft = previewApplied.draft;
+    return findSimilarReusableOutputs({
+      query: {
+        code: draft.code,
+        name: draft.name,
+        purpose: draft.purpose,
+        jurisdiction: draft.jurisdiction,
+        regulator: draft.regulator,
+        outputTypeId: draft.outputTypeId,
+        composition: draft.composition,
+        fields: draft.fields,
+        validationRules: draft.validationRules,
+        defaultDeliveryChannelId: draft.defaultDeliveryChannelId,
+        signatureServiceRef: draft.signatureServiceRef,
+        encryptionPolicy: draft.encryptionPolicy,
+      },
+      configuredOutputs,
+      outputTypes,
+      associations,
+      formats: regulatoryFormats,
+      minScore: 40,
+      semanticNoteFromTotalia: `Complemento semántico TOTALiA® sobre "${interpretation.sourceFileName}" (confianza ${interpretation.confidenceLevel}).`,
+    });
+  }, [
+    interpretation,
+    previewApplied,
+    configuredOutputs,
+    outputTypes,
+    associations,
+    regulatoryFormats,
+  ]);
+
+  // Scenario B target output & before/after comparison
+  const targetExistingOutput = useMemo(
+    () => configuredOutputs.find((o) => o.id === selectedTargetOutputId) || null,
+    [configuredOutputs, selectedTargetOutputId]
+  );
+
+  const comparisonReport = useMemo(() => {
+    if (!interpretation || !targetExistingOutput) return null;
+    return compareInterpretationWithExistingOutput({
+      interpretation,
+      existingOutput: targetExistingOutput,
+      outputTypes,
+      deliveryChannels,
+    });
+  }, [interpretation, targetExistingOutput, outputTypes, deliveryChannels]);
+
+  // Auto-select all non-removal diffs by default when comparison changes (removals default unchecked for safety or checked? Check explicit ones; leave field_removed unchecked by default so user explicitly opts in)
+  useEffect(() => {
+    if (!comparisonReport) {
+      setAcceptedDiffIds([]);
+      return;
+    }
+    setAcceptedDiffIds(
+      comparisonReport.diffs
+        .filter((d) => d.category !== 'field_removed')
+        .map((d) => d.id)
+    );
+  }, [comparisonReport?.targetOutputId, interpretation?.sourceFileName]);
+
+  const targetImpact = useMemo(() => {
+    if (!targetExistingOutput) return null;
+    return analyzeVersionImpact({
+      output: targetExistingOutput,
+      associations,
+      formats: regulatoryFormats,
+      allOutputs: configuredOutputs,
+    });
+  }, [targetExistingOutput, associations, regulatoryFormats, configuredOutputs]);
 
   const handleSelectFile = (file: File | null | undefined) => {
     if (!file) return;
@@ -112,18 +534,40 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     setInterpretation(null);
   };
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const handleCancelAnalysis = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  };
+
   const handleAnalyzeWithTotalia = async () => {
     if (!selectedFile) {
       setErrorMsg('Seleccione un anexo normativo antes de iniciar la interpretación.');
       return;
     }
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsAnalyzing(true);
     setErrorMsg(null);
     try {
       const base64Data = await readFileAsBase64(selectedFile);
+      if (controller.signal.aborted) return;
+
       const response = await fetch('/api/totalia/interpret-annex', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           fileName: selectedFile.name,
           mimeType: selectedFile.type,
@@ -132,28 +576,244 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
         }),
       });
 
-      const data = await response.json();
+      let data: Record<string, any> | null = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+
       if (!response.ok) {
+        const retryHint =
+          data?.retryable && data?.retryAfterSeconds
+            ? ` Puede reintentar en aproximadamente ${data.retryAfterSeconds} s.`
+            : '';
+        const attemptsHint =
+          typeof data?.attempts === 'number' && data.attempts > 1
+            ? ` (${data.attempts} intentos realizados)`
+            : '';
         throw new Error(
-          data?.error ||
+          `${
+            data?.error ||
             'TOTALiA® no pudo interpretar el anexo normativo en este momento.'
+          }${attemptsHint}${retryHint}`
         );
       }
       setInterpretation(data as NormativeAnnexInterpretation);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Error inesperado al interpretar el anexo normativo.'
-      );
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMsg('Interpretación cancelada por el usuario.');
+      } else {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Error inesperado al interpretar el anexo normativo.'
+        );
+      }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsAnalyzing(false);
     }
   };
 
-  const handleApply = () => {
-    if (!interpretation || !previewApplied) return;
-    onApplyInterpretation(interpretation, previewApplied);
+  const toggleFieldAccepted = (idx: number) => {
+    setAcceptedFieldIndices((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx]
+    );
+  };
+
+  const toggleValidationAccepted = (idx: number) => {
+    setAcceptedValidationIndices((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx]
+    );
+  };
+
+  const toggleDiffAccepted = (diffId: string) => {
+    setAcceptedDiffIds((prev) =>
+      prev.includes(diffId) ? prev.filter((id) => id !== diffId) : [...prev, diffId]
+    );
+  };
+
+  const handleConfirmScenarioA = () => {
+    if (!interpretation || !previewApplied || !normativeSourceDoc) return;
+
+    if (onConfirmScenarioANewNorm) {
+      const today = new Date().toISOString().slice(0, 10);
+      const parsedEntities = metaEntityTypesText
+        .split(/[,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      let newOrganismToRegister: ReceivingOrganismDefinition | undefined;
+      if (!organismExistsInCatalog && confirmRegisterOrganism && metaRegulator.trim()) {
+        const cleanShort =
+          metaRegulatorShort.trim().toUpperCase() ||
+          metaRegulator.trim().slice(0, 8).toUpperCase().replace(/[^A-Z0-9]/g, '');
+        newOrganismToRegister = {
+          id: `ORG-AI-${Date.now().toString(36).toUpperCase()}`,
+          code: cleanShort || 'ORG-NEW',
+          name: metaRegulator.trim(),
+          shortName: cleanShort || metaRegulator.trim().slice(0, 10),
+          country: metaCountry,
+          description: `Organismo receptor incorporado mediante confirmación humana desde anexo normativo "${interpretation.sourceFileName}".`,
+          officialUrl: '',
+          referenceUrls: [],
+          consultationDate: today,
+          isSystemDefault: false,
+        };
+      }
+
+      let newFormatToRegister: RegulatoryFormat | undefined;
+      let existingFormatIdToLink: string | undefined;
+
+      if (duplicateCheck.hasExactDuplicate) {
+        existingFormatIdToLink = duplicateCheck.duplicates[0]?.format.id;
+      } else if (confirmRegisterFormat && (metaFormatName.trim() || metaFormatCode.trim())) {
+        const fam = interpretation.suggestedOutputConfig.recommendedFamily;
+        const formatId = `FMT-AI-${Date.now().toString(36).toUpperCase()}`;
+        newFormatToRegister = {
+          id: formatId,
+          code: metaFormatCode.trim(),
+          internalCode: `INT-${(metaFormatCode.trim() || formatId).replace(/[^A-Za-z0-9_-]/g, '').toUpperCase()}`,
+          name: metaFormatName.trim() || previewApplied.draft.name,
+          jurisdiction: metaCountry,
+          country: metaCountry,
+          regulator: metaRegulator.trim() || previewApplied.matchedRegulatorName,
+          obligation:
+            interpretation.detectedDocumentMeta.normativeReference ||
+            interpretation.detectedDocumentMeta.documentTitle ||
+            'Obligación incorporada desde anexo normativo',
+          periodicity: metaPeriodicity || 'Mensual',
+          reportingModality: metaModality,
+          normativeVersion: metaDocVersion || 'v1.0',
+          daqueProfileId: '',
+          enabledTransmissionTypes: ['TX-ORDINARIO', 'TX-CORRECCION'],
+          description: interpretation.summary,
+          applicableEntityTypes: parsedEntities,
+          classificationStatus:
+            parsedEntities.length > 0
+              ? 'Clasificado y validado'
+              : 'Pendiente de clasificación',
+          lifecycleStatus: 'Borrador',
+          normativeAvailability: 'Vigente',
+          specificationValidity: {
+            validFrom: metaPubDate || today,
+            validTo: '2028-12-31',
+            versionLabel: metaDocVersion || 'v1.0',
+          },
+          technicalReadinessStatus:
+            interpretation.uninterpretedItems.length === 0
+              ? 'Especificación técnica completa'
+              : 'Especificación parcial',
+          supportedFamilies: [fam],
+          documentedRequirements: [
+            `Documento soporte: ${normativeSourceDoc.title} (${normativeSourceDoc.id})`,
+            ...(previewApplied.draft.deliveryConditionsNote
+              ? [previewApplied.draft.deliveryConditionsNote]
+              : []),
+          ],
+          provenanceKind: 'Aportado por el cliente',
+          provenanceRef: `${normativeSourceDoc.id} · ${interpretation.sourceFileName}`,
+          consultationDate: today,
+          verificationLevel: 'Aportado por el cliente',
+          supportDocument: {
+            fileName: interpretation.sourceFileName,
+            uploadedAt: today,
+            summary: interpretation.summary,
+          },
+          versionHistory: [
+            {
+              versionLabel: metaDocVersion || 'v1.0',
+              validFrom: metaPubDate || today,
+              validTo: '2028-12-31',
+              periodicity: metaPeriodicity || 'Mensual',
+              applicableEntityTypes: parsedEntities,
+              supportedFamilies: [fam],
+              changedAt: today,
+              changedBy: responsibleUser,
+              changeKind: 'Creación inicial',
+              changeSummary: `Formato incorporado desde anexo "${interpretation.sourceFileName}" previa revisión humana.`,
+            },
+          ],
+        };
+      }
+
+      onConfirmScenarioANewNorm({
+        interpretation,
+        applied: previewApplied,
+        normativeSourceDoc,
+        newOrganismToRegister,
+        newFormatToRegister,
+        existingFormatIdToLink,
+      });
+      return;
+    }
+
+    if (onApplyInterpretation) {
+      onApplyInterpretation(interpretation, previewApplied);
+    }
+  };
+
+  const handleConfirmScenarioB = () => {
+    if (
+      !interpretation ||
+      !normativeSourceDoc ||
+      !targetExistingOutput ||
+      !comparisonReport ||
+      !onConfirmScenarioBUpdateRevision
+    ) {
+      return;
+    }
+    if (acceptedDiffIds.length === 0) {
+      setErrorMsg('Seleccione al menos una diferencia para aplicar en la nueva revisión.');
+      return;
+    }
+
+    let formatToVersionUpdate:
+      | ScenarioBUpdateRevisionConfirmPayload['formatToVersionUpdate']
+      | undefined;
+
+    if (confirmVersionUpdateFormat && selectedTargetFormatId) {
+      const existingFmt = regulatoryFormats.find((f) => f.id === selectedTargetFormatId);
+      if (existingFmt) {
+        const parsedEntities = metaEntityTypesText
+          .split(/[,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        formatToVersionUpdate = {
+          existingFormat: existingFmt,
+          updatedFormat: {
+            ...existingFmt,
+            normativeVersion: metaDocVersion || existingFmt.normativeVersion,
+            periodicity: metaPeriodicity || existingFmt.periodicity,
+            applicableEntityTypes:
+              parsedEntities.length > 0
+                ? parsedEntities
+                : existingFmt.applicableEntityTypes,
+            provenanceRef: `${normativeSourceDoc.id} · ${interpretation.sourceFileName}`,
+            supportDocument: {
+              fileName: interpretation.sourceFileName,
+              uploadedAt: new Date().toISOString().slice(0, 10),
+              summary: interpretation.summary,
+            },
+          },
+          changeSummary: `Actualización normativa ${metaDocVersion || ''} desde "${interpretation.sourceFileName}" (${acceptedDiffIds.length} cambio(s) aceptados en borrador).`,
+        };
+      }
+    }
+
+    onConfirmScenarioBUpdateRevision({
+      interpretation,
+      normativeSourceDoc,
+      targetOutput: targetExistingOutput,
+      comparison: comparisonReport,
+      acceptedDiffIds,
+      fieldOverrides,
+      validationOverrides,
+      formatToVersionUpdate,
+    });
   };
 
   const renderFileKindIcon = (name: string) => {
@@ -172,13 +832,15 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     return <FileText className="w-4 h-4 text-[#1E4E8C] shrink-0" />;
   };
 
+  const delivery = interpretation?.deliveryRequirements;
+
   return (
     <div className="border border-slate-200 rounded-lg bg-white overflow-hidden shadow-xs">
       {/* Header with exact Application Logo for TOTALiA® */}
       <div className="px-4 py-3 bg-[#0F1F38] text-white flex items-center justify-between gap-3">
         <TotaliaBrandLockup
-          title="Importación de anexo normativo con TOTALiA®"
-          subtitle="Cargue PDF, Word (.docx/.doc), Excel (.xlsx/.xls) o imagen para sugerir la estructura completa"
+          title="Importación e interpretación de anexo normativo con TOTALiA®"
+          subtitle="Incorporación de nuevas normatividades (Escenario A) y actualización comparada de existentes (Escenario B)"
           darkBg
           logoClassName="w-7 h-7 object-contain"
         />
@@ -228,7 +890,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
             </div>
             <div>
               <p className="font-semibold text-slate-800">
-                Arrastre aquí el anexo normativo o circular técnica
+                Arrastre aquí el anexo normativo, circular técnica o plantilla oficial
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
                 Formatos admitidos: PDF (.pdf), Word (.docx, .doc), Excel (.xlsx, .xls) e imágenes (.png, .jpg, .webp) · Máx. 15 MB
@@ -283,12 +945,22 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                 type="text"
                 value={userNotes}
                 onChange={(e) => setUserNotes(e.target.value)}
-                placeholder="Ej. Tomar únicamente la hoja 'Estructura Detalle' o aplicar para bancos en México..."
+                placeholder="Ej. Tomar únicamente la hoja 'Estructura Detalle', o indicar si es actualización de un formato vigente..."
                 className="w-full border border-slate-300 rounded-md px-3 py-1.5 text-xs bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C]"
               />
             </div>
 
             <div className="flex items-center justify-end gap-2">
+              {isAnalyzing && (
+                <button
+                  type="button"
+                  onClick={handleCancelAnalysis}
+                  className="px-3 py-2 rounded-md border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Cancelar interpretación</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isAnalyzing}
@@ -330,182 +1002,1108 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
           </div>
         )}
 
-        {/* Interpretation Results */}
-        {interpretation && previewApplied && (
+        {/* Interpretation Results & Granular Human Confirmation Workflow */}
+        {interpretation && previewApplied && normativeSourceDoc && (
           <div className="space-y-4 pt-2 border-t border-slate-200">
-            {/* Summary + Metadata */}
+            {/* Summary + Registered Evidence Doc Preview */}
             <div className="p-3.5 rounded-md border border-blue-200 bg-blue-50/50 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-bold text-[#0F1F38]">
                   <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>Propuesta generada por TOTALiA®</span>
+                  <span>Interpretación lista para revisión humana</span>
                 </div>
-                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
-                  Confianza de lectura: {interpretation.confidenceLevel}
-                </span>
-              </div>
-
-              <p className="text-slate-700 leading-relaxed">{interpretation.summary}</p>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
-                <div className="bg-white border border-slate-200 rounded p-2">
-                  <div className="text-slate-500">Salida y archivo</div>
-                  <div className="font-semibold text-slate-900 mt-0.5">
-                    {previewApplied.draft.name}
-                  </div>
-                  <div className="font-mono text-slate-600 mt-0.5">
-                    {interpretation.suggestedOutputConfig.recommendedFamily} ·{' '}
-                    {previewApplied.draft.composition.encoding} · Delim:{' '}
-                    {previewApplied.draft.composition.delimiter}
-                  </div>
-                </div>
-
-                <div className="bg-white border border-slate-200 rounded p-2">
-                  <div className="text-slate-500">País y entidad detectada</div>
-                  <div className="font-semibold text-slate-900 mt-0.5">
-                    {previewApplied.matchedCountry || 'Por confirmar'}
-                  </div>
-                  <div className="text-slate-600 mt-0.5 truncate">
-                    {interpretation.detectedDocumentMeta.regulatorShortOrName ||
-                      'Sin entidad explícita'}
-                  </div>
-                </div>
-
-                <div className="bg-white border border-slate-200 rounded p-2">
-                  <div className="text-slate-500">Formato y periodicidad</div>
-                  <div className="font-semibold text-slate-900 mt-0.5">
-                    {interpretation.detectedDocumentMeta.formatCode
-                      ? `${interpretation.detectedDocumentMeta.formatCode} · `
-                      : ''}
-                    {interpretation.detectedDocumentMeta.periodicity}
-                  </div>
-                  <div className="font-mono text-slate-600 mt-0.5 truncate">
-                    {previewApplied.draft.composition.fileNamePattern}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* CRITICAL: Explicitly reported UNINTERPRETED / AMBIGUOUS items */}
-            <div
-              className={`p-3.5 rounded-md border space-y-2 ${
-                interpretation.uninterpretedItems.length > 0
-                  ? 'border-amber-300 bg-amber-50/70'
-                  : 'border-emerald-200 bg-emerald-50/50'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-bold text-slate-900">
-                  {interpretation.uninterpretedItems.length > 0 ? (
-                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  )}
-                  <span>
-                    {interpretation.uninterpretedItems.length > 0
-                      ? `Aspectos no interpretados o pendientes de confirmación (${interpretation.uninterpretedItems.length})`
-                      : 'Sin elementos ambiguos detectados en el anexo'}
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="font-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                    Doc: {normativeSourceDoc.id} · {normativeSourceDoc.sha256}
+                  </span>
+                  <span className="font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                    Confianza: {interpretation.confidenceLevel}
                   </span>
                 </div>
               </div>
+              <p className="text-slate-700 leading-relaxed">{interpretation.summary}</p>
+            </div>
 
-              {interpretation.uninterpretedItems.length > 0 ? (
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                  {interpretation.uninterpretedItems.map((item, idx) => (
-                    <div
-                      key={`${item.aspect}-${idx}`}
-                      className="p-2.5 rounded bg-white border border-amber-200 text-[11px] space-y-0.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-bold text-slate-900">{item.aspect}</span>
-                        <span className="font-semibold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded text-[10px]">
-                          {item.category}
-                        </span>
-                      </div>
-                      <p className="text-slate-700">{item.reason}</p>
-                      <p className="text-slate-600 font-medium">
-                        Acción recomendada: {item.recommendedAction}
-                      </p>
-                    </div>
-                  ))}
+            {/* Explicit Scenario Switcher (Escenario A vs Escenario B) */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setScenarioMode('new');
+                  if (activeTab === 'diffs') setActiveTab('fields');
+                }}
+                className={`p-3 rounded-md border text-left transition-colors cursor-pointer ${
+                  scenarioMode === 'new'
+                    ? 'border-[#1E4E8C] bg-blue-50/70 ring-1 ring-[#1E4E8C]'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-[#1E4E8C]" />
+                    Escenario A · Nueva normatividad
+                  </span>
+                  {scenarioMode === 'new' && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#1E4E8C] text-white">
+                      Activo
+                    </span>
+                  )}
                 </div>
-              ) : (
-                <p className="text-[11px] text-emerald-900">
-                  Todos los parámetros de estructura, codificación y tipos de datos se leyeron explícitamente del documento.
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Incorpora una obligación o formato nuevo: revisa metadatos, registra organismo (si no existe), registra formato y crea salida en <strong>Borrador</strong>.
                 </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={!supportsScenarioB}
+                onClick={() => {
+                  setScenarioMode('update');
+                  setActiveTab('diffs');
+                }}
+                className={`p-3 rounded-md border text-left transition-colors ${
+                  !supportsScenarioB
+                    ? 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                    : scenarioMode === 'update'
+                    ? 'border-[#1E4E8C] bg-blue-50/70 ring-1 ring-[#1E4E8C] cursor-pointer'
+                    : 'border-slate-200 bg-white hover:bg-slate-50 cursor-pointer'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <GitBranch className="w-4 h-4 text-[#1E4E8C]" />
+                    Escenario B · Actualización de norma existente
+                  </span>
+                  {scenarioMode === 'update' && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#1E4E8C] text-white">
+                      Activo
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Compara antes vs. después contra una salida vigente y genera una <strong>nueva revisión en Borrador</strong> sin alterar versiones publicadas ni consumidores activos.
+                </p>
+              </button>
+            </div>
+
+            {/* Pre-Creation Reuse Check (Incremento 3): compare interpreted structure against existing outputs */}
+            {scenarioMode === 'new' &&
+              structuralSimilarityReport &&
+              structuralSimilarityReport.candidates.length > 0 && (
+                <SimilarOutputsRecommendationPanel
+                  compact
+                  maxVisible={3}
+                  title="Evaluación previa a creación: salidas existentes similares detectadas"
+                  subtitle="Antes de crear una nueva definición independiente, revise si conviene reutilizar una salida existente, asociarla por referencia, derivar una variante controlada o actualizarla en Escenario B."
+                  report={structuralSimilarityReport}
+                  onUseExisting={
+                    onReuseExistingOutput
+                      ? (out) => onReuseExistingOutput(out, 'use_existing', normativeSourceDoc)
+                      : undefined
+                  }
+                  onAssociateByReference={
+                    onReuseExistingOutput
+                      ? (out) =>
+                          onReuseExistingOutput(out, 'associate_by_reference', normativeSourceDoc)
+                      : undefined
+                  }
+                  onDeriveVariant={
+                    onReuseExistingOutput
+                      ? (out) => onReuseExistingOutput(out, 'derive_variant', normativeSourceDoc)
+                      : undefined
+                  }
+                  onCreateRevision={
+                    supportsScenarioB
+                      ? (out) => {
+                          setSelectedTargetOutputId(out.id);
+                          setScenarioMode('update');
+                          setActiveTab('diffs');
+                        }
+                      : undefined
+                  }
+                  onDuplicateIndependent={
+                    onReuseExistingOutput
+                      ? (out) =>
+                          onReuseExistingOutput(out, 'duplicate_independent', normativeSourceDoc)
+                      : undefined
+                  }
+                />
+              )}
+
+            {/* SCENARIO A: Editable Metadata, Organism Detection & Catalog Duplicate Check */}
+            {scenarioMode === 'new' && (
+              <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/50 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                  <div className="font-bold text-slate-900">
+                    Revisión y confirmación de metadatos regulatorios (Escenario A)
+                  </div>
+                  <span className="text-[11px] text-slate-600">
+                    Coincidencias en catálogo: <strong>{previewApplied.matchedFormats.length}</strong>
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-[11px]">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      País / Jurisdicción
+                    </label>
+                    <select
+                      aria-label="País o jurisdicción detectada"
+                      value={metaCountry}
+                      onChange={(e) => setMetaCountry(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                    >
+                      {AMERICAS_AND_EUROPE_COUNTRIES.map((c) => (
+                        <option key={c.country} value={c.country}>
+                          {c.country}
+                        </option>
+                      ))}
+                      {!AMERICAS_AND_EUROPE_COUNTRIES.some((c) => c.country === metaCountry) && (
+                        <option value={metaCountry}>{metaCountry}</option>
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Organismo receptor{' '}
+                      {metaRegulator.trim() && (
+                        <span
+                          className={`ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            organismExistsInCatalog
+                              ? 'bg-emerald-100 text-emerald-900'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {organismExistsInCatalog ? 'En catálogo' : 'Nuevo organismo'}
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Organismo receptor"
+                      value={metaRegulator}
+                      onChange={(e) => setMetaRegulator(e.target.value)}
+                      placeholder="Ej. Superintendencia Financiera de Chile (CMF)"
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Sigla del organismo
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Sigla del organismo"
+                      value={metaRegulatorShort}
+                      onChange={(e) => setMetaRegulatorShort(e.target.value)}
+                      placeholder="Ej. CMF, SFC, SBS"
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900 font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Código oficial del formato
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Código oficial del formato"
+                      value={metaFormatCode}
+                      onChange={(e) => setMetaFormatCode(e.target.value)}
+                      placeholder="Ej. F-901 / ANEXO-14"
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900 font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Nombre del formato regulatorio
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Nombre del formato regulatorio"
+                      value={metaFormatName}
+                      onChange={(e) => setMetaFormatName(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Periodicidad y modalidad
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        aria-label="Periodicidad"
+                        value={metaPeriodicity}
+                        onChange={(e) => setMetaPeriodicity(e.target.value)}
+                        className="w-1/2 border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                      />
+                      <select
+                        aria-label="Modalidad de reporte"
+                        value={metaModality}
+                        onChange={(e) =>
+                          setMetaModality(e.target.value as 'Periódico' | 'Por evento')
+                        }
+                        className="w-1/2 border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                      >
+                        <option value="Periódico">Periódico</option>
+                        <option value="Por evento">Por evento</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Nombre de la salida (Borrador)
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Nombre de la salida en borrador"
+                      value={metaOutputName}
+                      onChange={(e) => setMetaOutputName(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Versión / Fecha documento normativo
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        aria-label="Versión del documento normativo"
+                        value={metaDocVersion}
+                        onChange={(e) => setMetaDocVersion(e.target.value)}
+                        className="w-1/2 border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900 font-mono"
+                      />
+                      <input
+                        type="date"
+                        aria-label="Fecha de publicación del documento"
+                        value={metaPubDate}
+                        onChange={(e) => setMetaPubDate(e.target.value)}
+                        className="w-1/2 border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900 font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-0.5">
+                      Tipos de entidad obligados (coma)
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Tipos de entidad obligados"
+                      value={metaEntityTypesText}
+                      onChange={(e) => setMetaEntityTypesText(e.target.value)}
+                      placeholder="Ej. Bancos comerciales, Cooperativas"
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 bg-white text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Duplicate Detection Banner */}
+                {duplicateCheck.duplicates.length > 0 && (
+                  <div
+                    className={`p-2.5 rounded border text-[11px] space-y-1.5 ${
+                      duplicateCheck.hasExactDuplicate
+                        ? 'bg-rose-50 border-rose-300 text-rose-950'
+                        : 'bg-amber-50 border-amber-300 text-amber-950'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                      <span className="flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        {duplicateCheck.hasExactDuplicate
+                          ? 'Coincidencia exacta detectada en el catálogo regulatorio'
+                          : 'Posibles formatos similares encontrados en el catálogo'}
+                      </span>
+                      {supportsScenarioB && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScenarioMode('update');
+                            setActiveTab('diffs');
+                            const dupFmt = duplicateCheck.duplicates[0]?.format;
+                            if (dupFmt) {
+                              setSelectedTargetFormatId(dupFmt.id);
+                              const assoc = associations.find((a) => a.formatId === dupFmt.id);
+                              if (assoc) setSelectedTargetOutputId(assoc.configuredOutputId);
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded bg-[#1E4E8C] text-white font-semibold cursor-pointer"
+                        >
+                          Cambiar a Escenario B (Actualización)
+                        </button>
+                      )}
+                    </div>
+                    {duplicateCheck.duplicates.slice(0, 3).map((dup, idx) => (
+                      <div key={idx} className="text-[11px]">
+                        • [{dup.severity}] {dup.reason}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Human Confirmation Checkboxes for Catalog Registration */}
+                {onConfirmScenarioANewNorm && (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1 text-[11px] text-slate-800">
+                    {!organismExistsInCatalog && metaRegulator.trim() && (
+                      <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmRegisterOrganism}
+                          onChange={(e) => setConfirmRegisterOrganism(e.target.checked)}
+                        />
+                        <span>
+                          Registrar organismo nuevo “{metaRegulator.trim()}” ({metaCountry})
+                        </span>
+                      </label>
+                    )}
+                    {!duplicateCheck.hasExactDuplicate && (
+                      <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmRegisterFormat}
+                          onChange={(e) => setConfirmRegisterFormat(e.target.checked)}
+                        />
+                        <span>
+                          Registrar formato regulatorio en catálogo (estado Borrador)
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* SCENARIO B: Existing Output Target Selector + Version Impact Guardrail */}
+            {scenarioMode === 'update' && supportsScenarioB && (
+              <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/50 space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Salida configurada vigente a actualizar (se creará nueva revisión en Borrador)
+                    </label>
+                    <select
+                      aria-label="Salida vigente a actualizar"
+                      value={selectedTargetOutputId}
+                      onChange={(e) => setSelectedTargetOutputId(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900 font-medium"
+                    >
+                      {configuredOutputs.map((out) => (
+                        <option key={out.id} value={out.id}>
+                          {out.code} (v{out.version} · {out.status}) — {out.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Formato regulatorio de catálogo relacionado (opcional)
+                    </label>
+                    <select
+                      aria-label="Formato regulatorio relacionado"
+                      value={selectedTargetFormatId}
+                      onChange={(e) => setSelectedTargetFormatId(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900"
+                    >
+                      <option value="">Sin actualizar ficha de catálogo regulatorio</option>
+                      {regulatoryFormats.map((fmt) => (
+                        <option key={fmt.id} value={fmt.id}>
+                          {fmt.code || fmt.internalCode} — {fmt.name} ({fmt.regulator})
+                        </option>
+                      ))}
+                    </select>
+                    {selectedTargetFormatId && (
+                      <label className="inline-flex items-center gap-1.5 mt-1.5 text-[11px] font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmVersionUpdateFormat}
+                          onChange={(e) => setConfirmVersionUpdateFormat(e.target.checked)}
+                        />
+                        <span>Registrar nueva versión de especificación en la ficha del formato</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                {/* Consumer Impact Analysis */}
+                {targetExistingOutput && targetImpact && (
+                  <div className="p-2.5 rounded border border-amber-200 bg-amber-50/70 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <strong>Impacto sobre consumidores vigentes:</strong>{' '}
+                      {targetImpact.affectedAssociations.length} asociación(es) activa(s) apuntan a la familia de{' '}
+                      <span className="font-mono font-bold">
+                        {targetExistingOutput.code} v{targetExistingOutput.version}
+                      </span>
+                      . Al confirmar, la versión vigente permanecerá intacta y ninguna asociación cambiará automáticamente.
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Granular Review Tabs */}
+            <div className="border border-slate-200 rounded-md overflow-hidden">
+              <div className="flex flex-wrap items-center gap-1 px-2 pt-2 bg-slate-100 border-b border-slate-200 text-[11px]">
+                {scenarioMode === 'update' && comparisonReport && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('diffs')}
+                    className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                      activeTab === 'diffs'
+                        ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <FileDiff className="w-3.5 h-3.5" />
+                    <span>
+                      Diferencias Antes/Después ({acceptedDiffIds.length}/
+                      {comparisonReport.diffs.length})
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('fields')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'fields'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>
+                    Campos ({acceptedFieldIndices.length}/{interpretation.suggestedFields.length})
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('validations')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'validations'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>
+                    Validaciones ({acceptedValidationIndices.length}/
+                    {interpretation.suggestedValidations.length})
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('delivery')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'delivery'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Package className="w-3.5 h-3.5" />
+                  <span>
+                    Entrega y multiarchivo
+                    {delivery?.isMultiFile ? ` (${delivery.packageFiles.length})` : ''}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('uninterpreted')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'uninterpreted'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Pendientes ({interpretation.uninterpretedItems.length})</span>
+                </button>
+              </div>
+
+              {/* TAB: DIFFS (Scenario B Before vs After) */}
+              {activeTab === 'diffs' && scenarioMode === 'update' && comparisonReport && (
+                <div className="p-3 space-y-2.5 bg-white">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2 text-slate-700">
+                      <span>+{comparisonReport.summaryCounts.fieldsAdded} campos</span>
+                      <span>· ~{comparisonReport.summaryCounts.fieldsModified} modificados</span>
+                      <span>· -{comparisonReport.summaryCounts.fieldsRemoved} eliminados</span>
+                      <span>· {comparisonReport.summaryCounts.structureChanges} estructura</span>
+                      <span>· +{comparisonReport.summaryCounts.validationsAdded} validaciones</span>
+                      <span>· {comparisonReport.summaryCounts.deliveryChanges} entrega</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAcceptedDiffIds(comparisonReport.diffs.map((d) => d.id))
+                        }
+                        className="text-[#1E4E8C] font-semibold hover:underline cursor-pointer"
+                      >
+                        Aceptar todo
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => setAcceptedDiffIds([])}
+                        className="text-slate-600 font-semibold hover:underline cursor-pointer"
+                      >
+                        Desmarcar todo
+                      </button>
+                    </div>
+                  </div>
+
+                  {comparisonReport.diffs.length === 0 ? (
+                    <div className="p-3 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px]">
+                      No se detectaron diferencias entre el anexo cargado y la salida vigente{' '}
+                      <span className="font-mono font-bold">
+                        {comparisonReport.targetOutputCode} v{comparisonReport.targetOutputVersion}
+                      </span>
+                      .
+                    </div>
+                  ) : (
+                    <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                      {comparisonReport.diffs.map((diff) => {
+                        const checked = acceptedDiffIds.includes(diff.id);
+                        return (
+                          <div
+                            key={diff.id}
+                            className={`p-2.5 rounded border text-[11px] transition-colors ${
+                              checked
+                                ? 'border-blue-200 bg-blue-50/35'
+                                : 'border-slate-200 bg-slate-50/60 opacity-75'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2">
+                              <input
+                                type="checkbox"
+                                aria-label={`Aceptar cambio ${diff.title}`}
+                                checked={checked}
+                                onChange={() => toggleDiffAccepted(diff.id)}
+                                className="mt-0.5 cursor-pointer"
+                              />
+                              <div className="flex-1 min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-800 font-bold text-[10px]">
+                                    {diff.categoryLabel}
+                                  </span>
+                                  <EvidenceBadge level={diff.evidenceLevel} />
+                                  <span className="font-bold text-slate-900">{diff.title}</span>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-0.5">
+                                  <div className="px-2 py-1 rounded bg-white border border-slate-200">
+                                    <span className="text-[10px] font-bold uppercase text-slate-500">
+                                      Antes:{' '}
+                                    </span>
+                                    <span className="text-slate-700">{diff.beforeValue}</span>
+                                  </div>
+                                  <div className="px-2 py-1 rounded bg-emerald-50/70 border border-emerald-200">
+                                    <span className="text-[10px] font-bold uppercase text-emerald-800 inline-flex items-center gap-0.5">
+                                      <ArrowRight className="w-2.5 h-2.5" /> Después:{' '}
+                                    </span>
+                                    <span className="text-slate-900 font-medium">
+                                      {diff.afterValue}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="text-[10px] text-slate-600">
+                                  <strong>Evidencia ({diff.documentLocation}):</strong>{' '}
+                                  {diff.evidenceNote}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: FIELDS (Granular Accept/Reject + Inline Editing + Evidence) */}
+              {activeTab === 'fields' && (
+                <div className="bg-white">
+                  <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-700 font-medium">
+                      Revise, edite o desmarque cualquier campo antes de aplicar
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAcceptedFieldIndices(
+                            interpretation.suggestedFields.map((_, idx) => idx)
+                          )
+                        }
+                        className="text-[#1E4E8C] font-semibold hover:underline cursor-pointer"
+                      >
+                        Aceptar todos
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => setAcceptedFieldIndices([])}
+                        className="text-slate-600 font-semibold hover:underline cursor-pointer"
+                      >
+                        Ninguno
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-64 overflow-auto">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 sticky top-0">
+                        <tr>
+                          <th className="py-1.5 px-2 font-semibold">Inc.</th>
+                          <th className="py-1.5 px-2 font-semibold">Campo / Técnico</th>
+                          <th className="py-1.5 px-2 font-semibold">Tipo</th>
+                          <th className="py-1.5 px-2 font-semibold">Long.</th>
+                          <th className="py-1.5 px-2 font-semibold">Oblig.</th>
+                          <th className="py-1.5 px-2 font-semibold">Evidencia y ubicación</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 bg-white">
+                        {interpretation.suggestedFields.map((pf, idx) => {
+                          const checked = acceptedFieldIndices.includes(idx);
+                          const ov = fieldOverrides[idx] || {};
+                          const evLevel = inferEvidenceLevel(pf.evidenceLevel, pf.evidenceNote);
+                          return (
+                            <tr
+                              key={`${pf.technicalName}-${idx}`}
+                              className={checked ? '' : 'opacity-50 bg-slate-50'}
+                            >
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Aceptar campo ${pf.technicalName}`}
+                                  checked={checked}
+                                  onChange={() => toggleFieldAccepted(idx)}
+                                  className="cursor-pointer"
+                                />
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="text"
+                                  aria-label={`Etiqueta campo ${pf.technicalName}`}
+                                  value={ov.label ?? pf.label}
+                                  onChange={(e) =>
+                                    setFieldOverrides((prev) => ({
+                                      ...prev,
+                                      [idx]: { ...prev[idx], label: e.target.value },
+                                    }))
+                                  }
+                                  className="w-full border border-slate-200 rounded px-1.5 py-0.5 font-semibold text-slate-900 bg-white"
+                                />
+                                <div className="font-mono text-[10px] text-slate-500 mt-0.5">
+                                  {pf.technicalName} · {pf.recordSection}
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <select
+                                  aria-label={`Tipo de dato ${pf.technicalName}`}
+                                  value={ov.dataType ?? pf.dataType}
+                                  onChange={(e) =>
+                                    setFieldOverrides((prev) => ({
+                                      ...prev,
+                                      [idx]: {
+                                        ...prev[idx],
+                                        dataType: e.target
+                                          .value as NormativeFieldOverride['dataType'],
+                                      },
+                                    }))
+                                  }
+                                  className="border border-slate-200 rounded px-1 py-0.5 bg-white text-slate-800"
+                                >
+                                  <option value="Texto">Texto</option>
+                                  <option value="Entero">Entero</option>
+                                  <option value="Decimal">Decimal</option>
+                                  <option value="Fecha">Fecha</option>
+                                  <option value="Booleano">Booleano</option>
+                                  <option value="Catálogo">Catálogo</option>
+                                  <option value="Registro / Grupo">Registro / Grupo</option>
+                                </select>
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  aria-label={`Longitud ${pf.technicalName}`}
+                                  value={ov.length ?? pf.length}
+                                  onChange={(e) =>
+                                    setFieldOverrides((prev) => ({
+                                      ...prev,
+                                      [idx]: {
+                                        ...prev[idx],
+                                        length: Math.max(1, Number(e.target.value) || 1),
+                                      },
+                                    }))
+                                  }
+                                  className="w-14 border border-slate-200 rounded px-1 py-0.5 font-mono text-right bg-white"
+                                />
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Obligatorio ${pf.technicalName}`}
+                                  checked={ov.required ?? pf.required}
+                                  onChange={(e) =>
+                                    setFieldOverrides((prev) => ({
+                                      ...prev,
+                                      [idx]: { ...prev[idx], required: e.target.checked },
+                                    }))
+                                  }
+                                  className="cursor-pointer"
+                                />
+                              </td>
+                              <td className="py-1.5 px-2 max-w-xs">
+                                <div className="flex items-center gap-1.5">
+                                  <EvidenceBadge level={evLevel} />
+                                  {pf.documentLocation && (
+                                    <span className="font-mono text-[10px] text-slate-600 truncate">
+                                      {pf.documentLocation}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-600 mt-0.5 line-clamp-2">
+                                  {pf.evidenceNote}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB: VALIDATIONS (Granular Accept/Reject + Inline Editing + Evidence) */}
+              {activeTab === 'validations' && (
+                <div className="bg-white p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-700 font-medium">
+                      Reglas de validación propuestas con sustento normativo
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAcceptedValidationIndices(
+                            interpretation.suggestedValidations.map((_, idx) => idx)
+                          )
+                        }
+                        className="text-[#1E4E8C] font-semibold hover:underline cursor-pointer"
+                      >
+                        Aceptar todas
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => setAcceptedValidationIndices([])}
+                        className="text-slate-600 font-semibold hover:underline cursor-pointer"
+                      >
+                        Ninguna
+                      </button>
+                    </div>
+                  </div>
+                  {interpretation.suggestedValidations.length === 0 ? (
+                    <div className="p-3 rounded bg-slate-50 border border-slate-200 text-slate-600 text-[11px]">
+                      El anexo no documentó reglas de validación explícitas adicionales.
+                    </div>
+                  ) : (
+                    <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                      {interpretation.suggestedValidations.map((val, idx) => {
+                        const checked = acceptedValidationIndices.includes(idx);
+                        const ov = validationOverrides[idx] || {};
+                        const evLevel = inferEvidenceLevel(val.evidenceLevel, val.evidenceNote);
+                        return (
+                          <div
+                            key={`${val.name}-${idx}`}
+                            className={`p-2.5 rounded border text-[11px] space-y-1.5 ${
+                              checked
+                                ? 'border-slate-200 bg-white'
+                                : 'border-slate-200 bg-slate-50 opacity-55'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 flex-1 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Aceptar validación ${val.name}`}
+                                  checked={checked}
+                                  onChange={() => toggleValidationAccepted(idx)}
+                                  className="cursor-pointer"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Nombre validación ${idx + 1}`}
+                                  value={ov.name ?? val.name}
+                                  onChange={(e) =>
+                                    setValidationOverrides((prev) => ({
+                                      ...prev,
+                                      [idx]: { ...prev[idx], name: e.target.value },
+                                    }))
+                                  }
+                                  className="font-semibold text-slate-900 border border-slate-200 rounded px-1.5 py-0.5 flex-1 min-w-[160px]"
+                                />
+                                <EvidenceBadge level={evLevel} />
+                              </div>
+                              <select
+                                aria-label={`Severidad validación ${idx + 1}`}
+                                value={ov.severity ?? val.severity}
+                                onChange={(e) =>
+                                  setValidationOverrides((prev) => ({
+                                    ...prev,
+                                    [idx]: {
+                                      ...prev[idx],
+                                      severity: e.target.value as 'Bloqueante' | 'Advertencia',
+                                    },
+                                  }))
+                                }
+                                className="border border-slate-200 rounded px-1.5 py-0.5 bg-white font-semibold"
+                              >
+                                <option value="Bloqueante">Bloqueante</option>
+                                <option value="Advertencia">Advertencia</option>
+                              </select>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
+                              <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded">
+                                Campo: {val.targetFieldTechnicalName || '*'}
+                              </span>
+                              <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded">
+                                Condición: {ov.conditionExpression ?? val.conditionExpression}
+                              </span>
+                              {val.documentLocation && (
+                                <span className="font-mono text-[#1E4E8C]">
+                                  Ubicación: {val.documentLocation}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-600">
+                              <strong>Sustento:</strong> {val.evidenceNote}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: DELIVERY & MULTI-FILE */}
+              {activeTab === 'delivery' && (
+                <div className="bg-white p-3 space-y-3 text-[11px]">
+                  {!delivery ? (
+                    <div className="p-3 rounded bg-slate-50 border border-slate-200 text-slate-600">
+                      El anexo no incluye metadatos de empaquetado, multiarchivo, firma o cifrado estructurados.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="inline-flex items-center gap-1.5 font-bold text-slate-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={applyDeliveryRequirements}
+                            onChange={(e) => setApplyDeliveryRequirements(e.target.checked)}
+                          />
+                          <span>
+                            Aplicar condiciones declarativas de entrega y multiarchivo en el Borrador
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <EvidenceBadge
+                            level={inferEvidenceLevel(
+                              delivery.evidenceLevel,
+                              delivery.evidenceNote
+                            )}
+                          />
+                          {delivery.documentLocation && (
+                            <span className="font-mono text-[10px] text-slate-600">
+                              {delivery.documentLocation}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="p-2 rounded border border-slate-200 bg-slate-50">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">
+                            Empaquetado y tamaño máx.
+                          </div>
+                          <div className="font-semibold text-slate-900 mt-0.5">
+                            {delivery.packaging}
+                            {delivery.maxPackageSizeMb && delivery.maxPackageSizeMb > 0
+                              ? ` · Máx. ${delivery.maxPackageSizeMb} MB`
+                              : ''}
+                          </div>
+                        </div>
+
+                        <div className="p-2 rounded border border-slate-200 bg-slate-50">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">
+                            Firma digital y cifrado
+                          </div>
+                          <div className="font-semibold text-slate-900 mt-0.5">
+                            Firma:{' '}
+                            {delivery.digitalSignatureRequired
+                              ? delivery.digitalSignatureStandard || 'Requerida'
+                              : 'No documentada'}
+                          </div>
+                          <div className="text-slate-600 mt-0.5">
+                            Cifrado:{' '}
+                            {delivery.encryptionRequired
+                              ? delivery.encryptionDetail ||
+                                delivery.encryptionPolicy ||
+                                'Requerido'
+                              : delivery.encryptionPolicy || 'TLS de canal'}
+                          </div>
+                        </div>
+
+                        <div className="p-2 rounded border border-slate-200 bg-slate-50">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">
+                            Canal y nombrado
+                          </div>
+                          <div className="font-semibold text-slate-900 mt-0.5">
+                            {delivery.transmissionChannel || 'Canal no especificado'}
+                          </div>
+                          {delivery.namingConventionNotes && (
+                            <div className="text-slate-600 mt-0.5 truncate">
+                              {delivery.namingConventionNotes}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {delivery.isMultiFile && delivery.packageFiles.length > 0 && (
+                        <div className="border border-slate-200 rounded overflow-hidden">
+                          <div className="px-2.5 py-1.5 bg-slate-100 font-bold text-slate-800">
+                            Archivos del paquete multiarchivo ({delivery.packageFiles.length})
+                          </div>
+                          <table className="w-full text-left border-collapse text-[11px]">
+                            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                              <tr>
+                                <th className="py-1.5 px-2">Rol</th>
+                                <th className="py-1.5 px-2">Cardinalidad</th>
+                                <th className="py-1.5 px-2">Patrón de nombre</th>
+                                <th className="py-1.5 px-2">Descripción / Sustento</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200">
+                              {delivery.packageFiles.map((pf, idx) => (
+                                <tr key={idx}>
+                                  <td className="py-1.5 px-2 font-bold text-[#1E4E8C]">
+                                    {pf.role}
+                                  </td>
+                                  <td className="py-1.5 px-2 text-slate-700">
+                                    {pf.cardinality}
+                                  </td>
+                                  <td className="py-1.5 px-2 font-mono text-slate-800">
+                                    {pf.fileNamePattern}
+                                  </td>
+                                  <td className="py-1.5 px-2 text-slate-600">
+                                    {pf.description}
+                                    {pf.evidenceNote ? ` (${pf.evidenceNote})` : ''}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {delivery.particularRestrictions &&
+                        delivery.particularRestrictions.length > 0 && (
+                          <div className="p-2.5 rounded border border-blue-200 bg-blue-50/40">
+                            <div className="font-bold text-slate-900 mb-1">
+                              Restricciones particulares documentadas
+                            </div>
+                            <ul className="list-disc pl-4 space-y-0.5 text-slate-700">
+                              {delivery.particularRestrictions.map((r, i) => (
+                                <li key={i}>{r}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: UNINTERPRETED / PENDING */}
+              {activeTab === 'uninterpreted' && (
+                <div className="bg-white p-3 space-y-2 text-[11px]">
+                  {interpretation.uninterpretedItems.length === 0 ? (
+                    <div className="p-3 rounded bg-emerald-50 border border-emerald-200 text-emerald-900">
+                      Todos los parámetros críticos del anexo fueron leídos sin ambigüedades reportadas.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                      {interpretation.uninterpretedItems.map((item, idx) => (
+                        <div
+                          key={`${item.aspect}-${idx}`}
+                          className="p-2.5 rounded bg-amber-50/50 border border-amber-200 space-y-0.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900">{item.aspect}</span>
+                            <span className="font-semibold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded text-[10px]">
+                              {item.category}
+                            </span>
+                          </div>
+                          <p className="text-slate-700">{item.reason}</p>
+                          <p className="text-slate-600 font-medium">
+                            Acción recomendada: {item.recommendedAction}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
-            {/* Interpreted Fields Table Preview */}
-            <div className="border border-slate-200 rounded-md overflow-hidden">
-              <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[11px] font-semibold text-slate-800">
-                <span>
-                  Estructura de campos sugerida ({previewApplied.draft.fields.length})
-                </span>
-                <span>
-                  Validaciones detectadas: {previewApplied.draft.validationRules.length} ·
-                  Formatos coincidentes: {previewApplied.matchedFormats.length}
-                </span>
+            {/* Governance Guardrail + Human Confirmation CTA */}
+            <div className="p-3 rounded-md bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[11px] text-slate-600 max-w-xl">
+                <strong className="text-slate-800">Confirmación humana obligatoria:</strong>{' '}
+                TOTALiA® aplica únicamente los elementos aceptados en estado{' '}
+                <strong>Borrador</strong>. Nunca aprueba, publica, activa ni transmite salidas automáticamente.
               </div>
-              <div className="max-h-52 overflow-auto">
-                <table className="w-full text-left border-collapse text-[11px]">
-                  <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 sticky top-0">
-                    <tr>
-                      <th className="py-1.5 px-2.5 font-semibold">#</th>
-                      <th className="py-1.5 px-2.5 font-semibold">Campo técnico / Etiqueta</th>
-                      <th className="py-1.5 px-2.5 font-semibold">Tipo</th>
-                      <th className="py-1.5 px-2.5 font-semibold text-right">Long.</th>
-                      <th className="py-1.5 px-2.5 font-semibold">Oblig.</th>
-                      <th className="py-1.5 px-2.5 font-semibold">Sustento en anexo</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 bg-white">
-                    {previewApplied.draft.fields.map((fld, idx) => (
-                      <tr key={fld.id}>
-                        <td className="py-1.5 px-2.5 font-mono tabular-nums text-slate-500">
-                          {idx + 1}
-                        </td>
-                        <td className="py-1.5 px-2.5">
-                          <div className="font-semibold text-slate-900">{fld.label}</div>
-                          <div className="font-mono text-[10px] text-slate-500">
-                            {fld.technicalName}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-2.5 text-slate-700">
-                          {fld.dataType}
-                          {fld.scale !== undefined && fld.dataType === 'Decimal'
-                            ? ` (${fld.precision || fld.length},${fld.scale})`
-                            : ''}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-right font-mono tabular-nums text-slate-800">
-                          {fld.length}
-                        </td>
-                        <td className="py-1.5 px-2.5">
-                          {fld.required ? 'Sí' : 'Opcional'}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-slate-600 max-w-xs truncate">
-                          {fld.evidenceSourceRef?.replace(/^TOTALiA® \([^)]+\): /, '')}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
 
-            {/* Apply CTA */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <p className="text-[11px] text-slate-500">
-                Podrá ajustar cualquier campo, parámetro técnico o asociación antes de guardar.
-              </p>
-              <button
-                type="button"
-                onClick={handleApply}
-                className="px-4 py-2 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Aplicar configuración sugerida</span>
-              </button>
+              {scenarioMode === 'update' && supportsScenarioB ? (
+                <button
+                  type="button"
+                  disabled={acceptedDiffIds.length === 0 || !targetExistingOutput}
+                  onClick={handleConfirmScenarioB}
+                  className="px-4 py-2 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-400 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <GitBranch className="w-4 h-4" />
+                  <span>
+                    Confirmar y crear revisión en Borrador ({acceptedDiffIds.length} cambio(s))
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleConfirmScenarioA}
+                  className="px-4 py-2 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {onConfirmScenarioANewNorm
+                      ? 'Confirmar e incorporar en Borrador'
+                      : 'Aplicar configuración aceptada'}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         )}

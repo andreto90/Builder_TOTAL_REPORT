@@ -24,8 +24,10 @@ import {
 import {
   WizardFormatSelection,
   buildWizardAssociationRecords,
+  findSimilarReusableOutputs,
 } from '../domain/engine';
 import { HelpTooltip } from './HelpTooltip';
+import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { SimplifiedOutputWizardModal } from './SimplifiedOutputWizardModal';
 import { generateAndDownloadWordManual } from '../utils/generateWordManual';
 
@@ -48,6 +50,7 @@ export const DashboardCatalogView: React.FC = () => {
     openOutputInBuilder,
     openAssociationForOutput,
     createNewRevisionFromOutput,
+    deriveVariantFromOutput,
     duplicateOutputIndependently,
     deleteConfiguredOutput,
     saveConfiguredOutput,
@@ -63,6 +66,13 @@ export const DashboardCatalogView: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [regulatorFilter, setRegulatorFilter] = useState<string>('ALL');
 
+  // Inline smart similarity finder in Module A
+  const [showSimilarityFinder, setShowSimilarityFinder] = useState<boolean>(false);
+  const [simReferenceOutputId, setSimReferenceOutputId] = useState<string>('');
+  const [simPurposeText, setSimPurposeText] = useState<string>('');
+  const [simFieldNamesText, setSimFieldNamesText] = useState<string>('');
+  const [simFamily, setSimFamily] = useState<string>('ALL');
+
   // Modal: Simplified Output Creation Assistant
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
 
@@ -71,6 +81,11 @@ export const DashboardCatalogView: React.FC = () => {
   const [revisionJustification, setRevisionJustification] = useState<string>(
     'Ajuste de estructura requerido por actualización de circular.'
   );
+
+  // Modal: Derive Controlled Variant
+  const [variantTarget, setVariantTarget] = useState<ConfiguredOutput | null>(null);
+  const [variantCode, setVariantCode] = useState<string>('');
+  const [variantName, setVariantName] = useState<string>('');
 
   // Modal: Duplicate Output
   const [duplicateTarget, setDuplicateTarget] = useState<ConfiguredOutput | null>(null);
@@ -126,6 +141,109 @@ export const DashboardCatalogView: React.FC = () => {
     () => configuredOutputs.map((o) => o.code),
     [configuredOutputs]
   );
+
+  const similarityReport = useMemo(() => {
+    if (!showSimilarityFinder) return null;
+    const refOut = simReferenceOutputId
+      ? configuredOutputs.find((o) => o.id === simReferenceOutputId)
+      : undefined;
+
+    if (refOut) {
+      return findSimilarReusableOutputs({
+        query: {
+          excludeOutputId: refOut.id,
+          code: refOut.code,
+          name: refOut.name,
+          purpose: refOut.purpose,
+          jurisdiction: refOut.jurisdiction,
+          regulator: refOut.regulator,
+          outputTypeId: refOut.outputTypeId,
+          composition: refOut.composition,
+          fields: refOut.fields,
+          validationRules: refOut.validationRules,
+          defaultDeliveryChannelId: refOut.defaultDeliveryChannelId,
+          signatureServiceRef: refOut.signatureServiceRef,
+          encryptionPolicy: refOut.encryptionPolicy,
+          dataContractId: refOut.dataContractId,
+        },
+        configuredOutputs,
+        outputTypes,
+        transmissionTypes,
+        associations,
+        formats: regulatoryFormats,
+        dataContracts,
+        minScore: 25,
+      });
+    }
+
+    const parsedFields = simFieldNamesText
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((name, idx) => ({
+        id: `QFLD-${idx}`,
+        technicalName: name.toLowerCase().replace(/\s+/g, '_'),
+        label: name,
+        description: name,
+        recordSection: 'Detalle' as const,
+        order: idx + 1,
+        dataType: (/fecha|corte|date/i.test(name)
+          ? 'Fecha'
+          : /saldo|importe|monto|valor|capital|tasa/i.test(name)
+            ? 'Decimal'
+            : 'Texto') as 'Fecha' | 'Decimal' | 'Texto',
+        physicalType: 'VARCHAR(30)',
+        length: 20,
+        lengthUnit: 'Caracteres' as const,
+        required: true,
+        nullable: false,
+        formatMask: '',
+        defaultValue: '',
+        paddingChar: 'Ninguno' as const,
+        alignment: 'Izquierda' as const,
+        overflowRule: 'Bloquear con error' as const,
+        protectionClass: 'Parametrizable' as const,
+        evidenceState: 'Sustento explícito' as const,
+        evidenceSourceRef: 'Consulta de similitud',
+        mapping: {
+          transformationKind: 'Directo' as const,
+          sourceContractId: '',
+          sourceField: '',
+          expression: '',
+          isParameterizedPoint: false,
+          emptyTreatment: 'Error bloqueante' as const,
+        },
+      }));
+
+    return findSimilarReusableOutputs({
+      query: {
+        name: simPurposeText || searchQuery,
+        purpose: simPurposeText || searchQuery,
+        family: simFamily !== 'ALL' ? (simFamily as any) : undefined,
+        fields: parsedFields,
+      },
+      configuredOutputs,
+      outputTypes,
+      transmissionTypes,
+      associations,
+      formats: regulatoryFormats,
+      dataContracts,
+      minScore: 25,
+    });
+  }, [
+    showSimilarityFinder,
+    simReferenceOutputId,
+    simPurposeText,
+    simFieldNamesText,
+    simFamily,
+    searchQuery,
+    configuredOutputs,
+    outputTypes,
+    transmissionTypes,
+    associations,
+    regulatoryFormats,
+    dataContracts,
+  ]);
 
   const openCreateOutputModal = () => {
     setShowCreateModal(true);
@@ -474,6 +592,123 @@ export const DashboardCatalogView: React.FC = () => {
             </select>
           </div>
         </div>
+
+        {/* Inline Smart Similarity & Reuse Search Toggle inside Module A */}
+        <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] text-slate-600">
+            Antes de diseñar una nueva salida, verifique si existe una estructura compatible para reutilizar por referencia o derivar una variante controlada.
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSimilarityFinder((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold border cursor-pointer ${
+              showSimilarityFinder
+                ? 'bg-indigo-700 text-white border-indigo-700'
+                : 'bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {showSimilarityFinder
+              ? 'Ocultar buscador de salidas similares'
+              : 'Buscar salidas similares y reutilizables'}
+          </button>
+        </div>
+
+        {showSimilarityFinder && (
+          <div className="pt-3 border-t border-indigo-100 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Comparar contra salida existente
+                </label>
+                <select
+                  aria-label="Salida de referencia para similitud"
+                  value={simReferenceOutputId}
+                  onChange={(e) => setSimReferenceOutputId(e.target.value)}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white"
+                >
+                  <option value="">— Búsqueda por propósito / campos —</option>
+                  {configuredOutputs.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.code} (v{o.version}) — {o.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Propósito o nombre buscado
+                </label>
+                <input
+                  type="text"
+                  disabled={Boolean(simReferenceOutputId)}
+                  value={simPurposeText}
+                  onChange={(e) => setSimPurposeText(e.target.value)}
+                  placeholder="Ej. Saldos de cartera comercial"
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Campos esperados (separados por coma)
+                </label>
+                <input
+                  type="text"
+                  disabled={Boolean(simReferenceOutputId)}
+                  value={simFieldNamesText}
+                  onChange={(e) => setSimFieldNamesText(e.target.value)}
+                  placeholder="Ej. fecha_corte, id_obligacion, razon_social, saldo"
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Familia técnica objetivo
+                </label>
+                <select
+                  disabled={Boolean(simReferenceOutputId)}
+                  value={simFamily}
+                  onChange={(e) => setSimFamily(e.target.value)}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
+                >
+                  <option value="ALL">Cualquier familia</option>
+                  <option value="CSV">CSV</option>
+                  <option value="TXT">TXT</option>
+                  <option value="XML">XML</option>
+                  <option value="AVRO">AVRO</option>
+                  <option value="XBRL">XBRL</option>
+                  <option value="PDF">PDF</option>
+                  <option value="XLSX">XLSX</option>
+                </select>
+              </div>
+            </div>
+
+            {similarityReport && (
+              <SimilarOutputsRecommendationPanel
+                title="Candidatas reutilizables por similitud estructural y compatibilidad"
+                report={similarityReport}
+                onUseExisting={(out) => openOutputInBuilder(out.id, 1)}
+                onAssociateByReference={(out) => openAssociationForOutput(out.id)}
+                onDeriveVariant={(out) => {
+                  setVariantTarget(out);
+                  setVariantCode(`${out.code}-VAR`);
+                  setVariantName(`${out.name} (Variante controlada)`);
+                }}
+                onCreateRevision={(out) => {
+                  setRevisionTarget(out);
+                  setRevisionJustification(
+                    `Nueva revisión de ${out.code} para ajustes normativos o estructurales.`
+                  );
+                }}
+                onDuplicateIndependent={(out) => {
+                  setDuplicateTarget(out);
+                  setDuplicateCode(`${out.code}-COPIA`);
+                  setDuplicateName(`${out.name} (Copia Independiente)`);
+                }}
+              />
+            )}
+          </div>
+        )}
       </div>
 
       {/* Main Table of Configured Outputs */}
@@ -542,7 +777,7 @@ export const DashboardCatalogView: React.FC = () => {
                     className="hover:bg-slate-50/90 transition-colors align-top"
                   >
                     <td className="py-3 px-3.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono font-bold text-[#1E4E8C] tabular-nums">
                           {item.code}
                         </span>
@@ -551,6 +786,16 @@ export const DashboardCatalogView: React.FC = () => {
                             {item.derivationType}
                           </span>
                         )}
+                        {item.derivationType === 'Variante autorizada' &&
+                          (item.variantInheritance?.baseOutputCode || item.baseOutputId) && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-mono"
+                              title="Referencia exacta a configuración base heredada"
+                            >
+                              Base: {item.variantInheritance?.baseOutputCode || item.baseOutputId} v
+                              {item.variantInheritance?.baseOutputVersion || item.baseOutputVersion || '—'}
+                            </span>
+                          )}
                       </div>
                       <div className="font-semibold text-slate-900 mt-0.5">{item.name}</div>
                       <div className="text-[11px] text-slate-500 mt-0.5">
@@ -675,6 +920,20 @@ export const DashboardCatalogView: React.FC = () => {
                         >
                           <GitBranch className="w-3.5 h-3.5 text-[#1E4E8C]" />
                           Crear revisión
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVariantTarget(item);
+                            setVariantCode(`${item.code}-VAR`);
+                            setVariantName(`${item.name} (Variante)`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-xs font-medium cursor-pointer"
+                          title="Crear variante controlada: conserva referencia a la base y protege propiedades normativas"
+                        >
+                          <GitBranch className="w-3.5 h-3.5" />
+                          Variante
                         </button>
 
                         <button
@@ -912,6 +1171,81 @@ export const DashboardCatalogView: React.FC = () => {
                   className="px-3.5 py-1.5 rounded bg-rose-700 text-white font-semibold hover:bg-rose-800 cursor-pointer"
                 >
                   Sí, eliminar borrador
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 5: Derive Controlled Variant */}
+      {variantTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-md shadow-xl max-w-md w-full overflow-hidden">
+            <div className="px-4 py-3 bg-[#1E4E8C] text-white flex items-center justify-between">
+              <h3 className="text-sm font-bold">Crear variante controlada (herencia trazable)</h3>
+              <button
+                type="button"
+                onClick={() => setVariantTarget(null)}
+                className="text-xs text-blue-100 hover:text-white cursor-pointer"
+              >
+                Cerrar
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <p className="text-slate-600">
+                Se creará una variante controlada en <strong>v1.0 (Borrador)</strong> referenciando exactamente la base{' '}
+                <strong className="font-mono">
+                  {variantTarget.code} (v{variantTarget.version})
+                </strong>
+                . Las propiedades clasificadas como <strong>Normativa protegida</strong> quedarán bloqueadas frente a cambios directos no autorizados y la base no se verá afectada.
+              </p>
+              <div>
+                <label className="block font-semibold text-slate-800 mb-1">
+                  Código de la variante *
+                </label>
+                <input
+                  type="text"
+                  value={variantCode}
+                  onChange={(e) => setVariantCode(e.target.value)}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-800 mb-1">
+                  Nombre de la variante *
+                </label>
+                <input
+                  type="text"
+                  value={variantName}
+                  onChange={(e) => setVariantName(e.target.value)}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setVariantTarget(null)}
+                  className="px-3 py-1.5 rounded border border-slate-300 text-slate-700 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const created = deriveVariantFromOutput(
+                      variantTarget.id,
+                      variantCode,
+                      variantName
+                    );
+                    setVariantTarget(null);
+                    if (created) {
+                      openOutputInBuilder(created.id, 1);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded bg-[#1E4E8C] text-white font-semibold hover:bg-[#163A69] cursor-pointer"
+                >
+                  Crear variante y abrir
                 </button>
               </div>
             </div>

@@ -18,7 +18,12 @@ import {
   Unlink,
 } from 'lucide-react';
 import { useConfigurator } from '../context/ConfiguratorContext';
-import { resolveFormatAssociation } from '../domain/engine';
+import {
+  resolveAssociationCountryContext,
+  resolveExactOutputForAssociation,
+  resolveFormatAssociation,
+  validateAssociationContext,
+} from '../domain/engine';
 import { FormatOutputAssociation } from '../domain/types';
 import { HelpTooltip } from './HelpTooltip';
 import { DestinationFormatsCatalogView } from './DestinationFormatsCatalogView';
@@ -121,42 +126,30 @@ export const AssociationsMatrixView: React.FC = () => {
     }
   }, [selectedAssoc]);
 
-  // Live compatibility check inside New Association Modal (Scenario 5)
-  const modalCompatibilityDiagnostic = useMemo(() => {
+  // Live compatibility check inside New Association Modal using uniform validateAssociationContext
+  const modalValidation = useMemo(() => {
     const out = configuredOutputs.find((o) => o.id === newOutputId);
     const trn = transmissionTypes.find((t) => t.id === newTransId);
     const outType = outputTypes.find((t) => t.id === out?.outputTypeId);
     const fmt = regulatoryFormats.find((f) => f.id === newFormatId);
 
-    if (!out || !trn || !outType || !fmt) return null;
+    if (!fmt) return null;
 
-    if (!trn.compatibleFamilies.includes(outType.family)) {
-      return {
-        compatible: false,
-        reason: `Asociación incompatible: El tipo de transmisión "${trn.name}" solo admite archivos (${trn.compatibleFamilies.join(
-          ', '
-        )}), pero la salida seleccionada "${out.code}" es de tipo ${outType.family}.`,
-        howToFix: `Seleccione un tipo de transmisión compatible con ${outType.family} o elija otra salida configurada.`,
-      };
-    }
+    const contextCountry = resolveAssociationCountryContext(fmt, out);
 
-    const existingDuplicate = associations.find(
-      (a) =>
-        a.status === 'Activa' &&
-        a.formatId === fmt.id &&
-        a.transmissionTypeId === trn.id &&
-        a.modality === newModality &&
-        a.environment === newEnv
-    );
-
-    if (existingDuplicate && newStatus === 'Activa') {
-      return {
-        compatible: true,
-        warning: `Atención: Ya existe una asociación activa (${existingDuplicate.code}) para el formato ${fmt.code}, modalidad ${newModality} en ${newEnv}. Si guarda otra asociación como "Activa" para la misma combinación, se detectará solapamiento de vigencias. Puede guardarla como "Instalada sin activar" si desea dejarla preparada sin conflicto.`,
-      };
-    }
-
-    return { compatible: true };
+    return validateAssociationContext({
+      format: fmt,
+      transmissionType: trn,
+      configuredOutput: out,
+      outputType: outType,
+      country: contextCountry,
+      existingAssociations: associations,
+      proposedStatus: newStatus,
+      proposedModality: newModality,
+      proposedEnvironment: newEnv,
+      proposedValidFrom: newValidFrom,
+      proposedValidTo: newValidTo,
+    });
   }, [
     configuredOutputs,
     newOutputId,
@@ -169,7 +162,38 @@ export const AssociationsMatrixView: React.FC = () => {
     newModality,
     newEnv,
     newStatus,
+    newValidFrom,
+    newValidTo,
   ]);
+
+  const modalCompatibilityDiagnostic = useMemo(() => {
+    if (!modalValidation) return null;
+    const isAllowed =
+      modalValidation.isValid &&
+      (newStatus !== 'Activa' || modalValidation.canActivate);
+
+    if (!isAllowed) {
+      return {
+        compatible: false,
+        reason:
+          modalValidation.blockers[0] ||
+          'La asociación seleccionada presenta incompatibilidades bloqueantes.',
+        blockers: modalValidation.blockers,
+        howToFix:
+          newStatus === 'Activa' &&
+          (configuredOutputs.find((o) => o.id === newOutputId)?.status === 'Borrador' ||
+            configuredOutputs.find((o) => o.id === newOutputId)?.status === 'En revisión')
+            ? 'Cambie el estado inicial a "Instalada sin activar" o "Borrador" para pruebas controladas, o apruebe y publique primero la salida configurada.'
+            : 'Ajuste el estado inicial, la vigencia, el tipo de transmisión, el formato o la salida seleccionada según las causas indicadas.',
+      };
+    }
+
+    return {
+      compatible: true,
+      warning: modalValidation.warnings[0],
+      warnings: modalValidation.warnings,
+    };
+  }, [modalValidation, newStatus, configuredOutputs, newOutputId]);
 
   // Resolution Simulator result
   const resolutionResult = useMemo(() => {
@@ -190,12 +214,13 @@ export const AssociationsMatrixView: React.FC = () => {
     const trn = transmissionTypes.find((t) => t.id === newTransId);
     const outType = outputTypes.find((t) => t.id === out?.outputTypeId);
 
-    if (!fmt || !out || !trn || !outType) return;
+    if (!fmt || !out || !trn || !outType || !modalValidation) return;
 
-    if (!trn.compatibleFamilies.includes(outType.family)) {
+    if (!modalValidation.isValid || (newStatus === 'Activa' && !modalValidation.canActivate)) {
       notify(
         'error',
-        `Asociación incompatible: El tipo de transmisión "${trn.name}" no admite archivos ${outType.family}. Corrija el tipo de transmisión o la salida seleccionada.`
+        modalValidation.blockers[0] ||
+          'Asociación bloqueada por validación de compatibilidad y estado.'
       );
       return;
     }
@@ -223,30 +248,48 @@ export const AssociationsMatrixView: React.FC = () => {
       updatedBy: activeUserRole,
     };
 
-    saveAssociation(created);
-    setSelectedAssocId(created.id);
-    setShowNewModal(false);
+    if (saveAssociation(created)) {
+      setSelectedAssocId(created.id);
+      setShowNewModal(false);
+    }
   };
 
   const handleToggleAssociationStatus = (assoc: FormatOutputAssociation) => {
     const nextStatus: FormatOutputAssociation['status'] =
       assoc.status === 'Activa' ? 'Instalada sin activar' : 'Activa';
 
-    if (nextStatus === 'Activa') {
-      const conflicting = associations.find(
-        (a) =>
-          a.id !== assoc.id &&
-          a.status === 'Activa' &&
-          a.formatId === assoc.formatId &&
-          a.transmissionTypeId === assoc.transmissionTypeId &&
-          a.modality === assoc.modality &&
-          a.environment === assoc.environment
-      );
-      if (conflicting) {
+    const fmt = regulatoryFormats.find((f) => f.id === assoc.formatId);
+    const trn = transmissionTypes.find((t) => t.id === assoc.transmissionTypeId);
+    const resolvedOut = resolveExactOutputForAssociation(assoc, configuredOutputs);
+    const out =
+      resolvedOut.output || configuredOutputs.find((o) => o.id === assoc.configuredOutputId);
+    const outType = outputTypes.find((t) => t.id === out?.outputTypeId);
+
+    if (nextStatus === 'Activa' && fmt && out) {
+      const contextCountry = resolveAssociationCountryContext(fmt, out);
+      const validation = validateAssociationContext({
+        format: fmt,
+        transmissionType: trn,
+        configuredOutput: out,
+        outputType: outType,
+        entityType: assoc.entityTypeScope,
+        country: contextCountry,
+        existingAssociations: associations,
+        currentAssociationId: assoc.id,
+        proposedStatus: 'Activa',
+        proposedModality: assoc.modality,
+        proposedEnvironment: assoc.environment,
+        proposedValidFrom: assoc.validFrom,
+        proposedValidTo: assoc.validTo,
+      });
+
+      if (!validation.isValid || !validation.canActivate) {
         notify(
-          'warning',
-          `Se activó ${assoc.code}, pero existe otra asociación activa (${conflicting.code}) para el mismo formato, modalidad y ambiente. Verifique el comprobador de vigencias.`
+          'error',
+          validation.blockers[0] ||
+            `No se puede activar operativamente la asociación ${assoc.code}.`
         );
+        return;
       }
     }
 
@@ -1062,25 +1105,42 @@ export const AssociationsMatrixView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Compatibility Diagnostic inside Modal (Scenario 5) */}
+              {/* Compatibility Diagnostic inside Modal */}
               {modalCompatibilityDiagnostic && !modalCompatibilityDiagnostic.compatible && (
-                <div className="p-3 rounded bg-rose-50 border border-rose-300 text-rose-950 space-y-1">
+                <div className="p-3 rounded bg-rose-50 border border-rose-300 text-rose-950 space-y-1.5">
                   <div className="font-bold flex items-center gap-1.5">
                     <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
-                    {modalCompatibilityDiagnostic.reason}
+                    <span>
+                      Asociación bloqueada ({modalCompatibilityDiagnostic.blockers?.length || 1} causa
+                      {(modalCompatibilityDiagnostic.blockers?.length || 1) > 1 ? 's' : ''})
+                    </span>
                   </div>
-                  <div className="text-[11px]">
+                  <ul className="list-disc list-inside space-y-0.5 text-[11px]">
+                    {(modalCompatibilityDiagnostic.blockers &&
+                    modalCompatibilityDiagnostic.blockers.length > 0
+                      ? modalCompatibilityDiagnostic.blockers
+                      : [modalCompatibilityDiagnostic.reason]
+                    ).map((b, idx) => (
+                      <li key={idx}>{b}</li>
+                    ))}
+                  </ul>
+                  <div className="text-[11px] pt-0.5">
                     <strong>Cómo corregirlo:</strong> {modalCompatibilityDiagnostic.howToFix}
                   </div>
                 </div>
               )}
 
-              {modalCompatibilityDiagnostic?.warning && (
-                <div className="p-2.5 rounded bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                  <span>{modalCompatibilityDiagnostic.warning}</span>
-                </div>
-              )}
+              {modalCompatibilityDiagnostic?.warnings &&
+                modalCompatibilityDiagnostic.warnings.length > 0 && (
+                  <div className="p-2.5 rounded bg-amber-50 border border-amber-300 text-amber-950 space-y-1">
+                    {modalCompatibilityDiagnostic.warnings.map((w, idx) => (
+                      <div key={idx} className="flex items-start gap-2 text-[11px]">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
                 <button

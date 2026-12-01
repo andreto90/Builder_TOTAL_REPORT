@@ -104,6 +104,13 @@ const EnterpriseWorkspaceShell: React.FC = () => {
     lastSavedAt,
     bannerMessage,
     clearBanner,
+    persistenceIssue,
+    clearPersistenceIssue,
+    exportCorruptPersistenceBackup,
+    trimPersistedRunArtifacts,
+    exportDomainJson,
+    restoreBackupSnapshot,
+    resetDemoData,
     totaliaSuggestions,
     configuredOutputs,
   } = useConfigurator();
@@ -473,6 +480,104 @@ const EnterpriseWorkspaceShell: React.FC = () => {
 
         {/* Main Content Area */}
         <main className="flex-1 min-w-0 md:h-full p-4 lg:p-6 space-y-4 overflow-y-auto">
+          {/* Storage Persistence Health & Recovery Banner */}
+          {persistenceIssue && (
+            <div
+              role="alert"
+              className={`p-3.5 rounded-md border text-xs space-y-2 ${
+                persistenceIssue.severity === 'error'
+                  ? 'bg-rose-50 border-rose-300 text-rose-950'
+                  : 'bg-amber-50 border-amber-300 text-amber-950'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
+                  <div>
+                    <div className="font-bold">{persistenceIssue.title}</div>
+                    <p className="mt-0.5">{persistenceIssue.message}</p>
+                  </div>
+                </div>
+                {!persistenceIssue.blocksAutoOverwrite && (
+                  <button
+                    type="button"
+                    onClick={clearPersistenceIssue}
+                    className="text-slate-600 hover:text-slate-900 font-bold cursor-pointer"
+                    aria-label="Cerrar alerta de almacenamiento"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {persistenceIssue.kind === 'CORRUPT_JSON' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const raw = exportCorruptPersistenceBackup();
+                      if (!raw) return;
+                      const blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `respaldo_crudo_localstorage_${new Date().toISOString().slice(0, 10)}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="px-2.5 py-1 rounded bg-white border border-rose-300 text-rose-900 font-semibold hover:bg-rose-100 cursor-pointer"
+                  >
+                    Exportar respaldo crudo
+                  </button>
+                )}
+                {persistenceIssue.kind === 'CORRUPT_JSON' && persistenceIssue.legacyBackupAvailable && (
+                  <button
+                    type="button"
+                    onClick={restoreBackupSnapshot}
+                    className="px-2.5 py-1 rounded bg-[#1E4E8C] text-white font-semibold hover:bg-[#163A69] cursor-pointer"
+                  >
+                    Restaurar respaldo previo (v14)
+                  </button>
+                )}
+                {persistenceIssue.kind === 'QUOTA_EXCEEDED' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={trimPersistedRunArtifacts}
+                      className="px-2.5 py-1 rounded bg-amber-800 text-white font-semibold hover:bg-amber-900 cursor-pointer"
+                    >
+                      Liberar caché de archivos generados
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const raw = exportDomainJson();
+                        const blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `respaldo_configurador_${new Date().toISOString().slice(0, 10)}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      className="px-2.5 py-1 rounded bg-white border border-amber-400 text-amber-950 font-semibold hover:bg-amber-100 cursor-pointer"
+                    >
+                      Exportar respaldo JSON
+                    </button>
+                  </>
+                )}
+                {persistenceIssue.kind === 'CORRUPT_JSON' && (
+                  <button
+                    type="button"
+                    onClick={resetDemoData}
+                    className="px-2.5 py-1 rounded bg-rose-700 text-white font-semibold hover:bg-rose-800 cursor-pointer"
+                  >
+                    Restablecer datos demo y desbloquear guardado
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Notification Banner */}
           {bannerMessage && (
             <div

@@ -8,6 +8,7 @@ import {
 } from '../domain/types';
 import {
   filterRegulatoryFormats,
+  resolveAssociationCountryContext,
   validateAssociationContext,
   generateTotaliaFormatRecommendations,
   checkFormatDuplicateCandidates,
@@ -121,6 +122,7 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
     deliveryChannels,
     configuredOutputs,
     outputTypes,
+    dataContracts,
     associations,
     executionRuns,
     preselectedAssocOutputId,
@@ -135,6 +137,7 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
     unlinkAssociation,
     openOutputInBuilder,
     createNewOutputForFormat,
+    deriveVariantFromOutput,
   } = useConfigurator();
 
   const activeEntityContext = useMemo(
@@ -363,8 +366,12 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
     setAssocTransmissionId(defaultTransId);
     setAssocChannelId(deliveryChannels[0]?.id || 'CHAN-MANUAL-01');
     setAssocModality('Inicial');
+    const defaultOut = configuredOutputs.find((o) => o.id === defaultOutputId);
     setAssocStatus(
-      format.classificationStatus === 'Pendiente de clasificación' ||
+      defaultOut?.status === 'Borrador' ||
+        defaultOut?.status === 'En revisión' ||
+        defaultOut?.status === 'Descontinuada' ||
+        format.classificationStatus === 'Pendiente de clasificación' ||
         format.normativeAvailability === 'Por entrar en vigencia' ||
         format.lifecycleStatus === 'Borrador' ||
         format.lifecycleStatus === 'Inactivo'
@@ -384,6 +391,11 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
     const out = configuredOutputs.find((o) => o.id === assocOutputId);
     const ot = outputTypes.find((t) => t.id === out?.outputTypeId);
     const trans = transmissionTypes.find((t) => t.id === assocTransmissionId);
+    const contextCountry = resolveAssociationCountryContext(
+      associateModalFormat,
+      out,
+      selectedCountry !== 'ALL' ? selectedCountry : undefined
+    );
     return validateAssociationContext({
       format: associateModalFormat,
       transmissionType: trans,
@@ -391,15 +403,13 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
       outputType: ot,
       entityType:
         selectedEntityType !== 'ALL' ? selectedEntityType : undefined,
-      country:
-        selectedCountry !== 'ALL'
-          ? selectedCountry
-          : (associateModalFormat.country || associateModalFormat.jurisdiction),
+      country: contextCountry,
       existingAssociations: associations,
       proposedStatus: assocStatus,
       proposedModality: assocModality,
       proposedEnvironment: globalEnvironment,
       proposedValidFrom: assocValidFrom,
+      proposedValidTo: 'Abierta',
     });
   }, [
     associateModalFormat,
@@ -430,7 +440,7 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
     ).replace(/[^A-Za-z0-9]/g, '');
     const newCode = `ASO-${cleanCode}-${associations.length + 1}`;
 
-    saveAssociation({
+    const saved = saveAssociation({
       id: `ASO-${Date.now()}`,
       code: newCode,
       formatId: associateModalFormat.id,
@@ -455,6 +465,8 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
       updatedAt: '2026-11-10',
       updatedBy: activeUserRole,
     });
+
+    if (!saved) return;
 
     setFeedbackBanner({
       type: 'success',
@@ -3925,6 +3937,9 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
                     configuredOutputs,
                     outputTypes,
                     transmissionTypes,
+                    associations,
+                    dataContracts,
+                    allFormats: regulatoryFormats,
                   });
                   return (
                     <div className="space-y-3">
@@ -3935,11 +3950,14 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
                             <li key={i}>{r}</li>
                           ))}
                         </ul>
+                        <p className="text-[11px] text-indigo-900 pt-1">
+                          La coincidencia estructural orienta la reutilización, pero no autoriza automáticamente la equivalencia normativa ni modifica asociaciones vigentes.
+                        </p>
                       </div>
 
                       <div className="space-y-2">
                         <div className="font-bold text-slate-800">
-                          Salidas configuradas candidatas para reutilización o asociación:
+                          Salidas configuradas candidatas para reutilización, asociación o variante:
                         </div>
                         {rec.reusableOutputs.length === 0 ? (
                           <div className="p-3 rounded bg-slate-50 border border-slate-200 text-slate-600">
@@ -3949,31 +3967,73 @@ export const DestinationFormatsCatalogView: React.FC<DestinationFormatsCatalogVi
                           rec.reusableOutputs.map((s) => (
                             <div
                               key={s.output.id}
-                              className="p-2.5 rounded border border-slate-200 bg-slate-50 flex items-center justify-between gap-3"
+                              className="p-2.5 rounded border border-slate-200 bg-slate-50 space-y-2"
                             >
-                              <div>
-                                <div className="font-bold text-slate-900">
-                                  <span className="font-mono text-[#1E4E8C]">
-                                    {s.output.code} (v{s.output.version})
-                                  </span>{' '}
-                                  — {s.output.name} [{s.output.status}]
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="space-y-1 min-w-0 flex-1">
+                                  <div className="font-bold text-slate-900">
+                                    <span className="font-mono text-[#1E4E8C]">
+                                      {s.output.code} (v{s.output.version})
+                                    </span>{' '}
+                                    — {s.output.name} [{s.output.status}]
+                                  </div>
+                                  {s.structuralAnalysis && (
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+                                      <span className="px-1.5 py-0.5 rounded bg-blue-50 text-[#1E4E8C] border border-blue-200">
+                                        Similitud {s.structuralAnalysis.similarityLevel} ({s.matchScore}%)
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-900 border border-emerald-200">
+                                        Técnica: {s.structuralAnalysis.technicalCompatibility}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200">
+                                        Normativa: {s.structuralAnalysis.normativeEquivalence}
+                                      </span>
+                                    </div>
+                                  )}
+                                  <div className="text-[11px] text-slate-600">
+                                    {s.matchReason}
+                                  </div>
+                                  {s.structuralAnalysis && s.structuralAnalysis.restrictions.length > 0 && (
+                                    <div className="text-[10px] text-amber-900">
+                                      Restricción: {s.structuralAnalysis.restrictions[0]}
+                                    </div>
+                                  )}
                                 </div>
-                                <div className="text-[11px] text-slate-600 mt-0.5">
-                                  {s.matchReason} (Puntaje: {s.matchScore}%)
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const fmt = totaliaModalFormat;
+                                      setTotaliaModalFormat(null);
+                                      handleOpenAssociateModal(fmt);
+                                      setAssocOutputId(s.output.id);
+                                    }}
+                                    className="px-2.5 py-1 rounded bg-[#1E4E8C] text-white text-[11px] font-bold hover:bg-[#163A69] cursor-pointer"
+                                  >
+                                    Asociar por referencia
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const fmtCode = (totaliaModalFormat.code || totaliaModalFormat.internalCode || 'FMT')
+                                        .replace(/[^A-Za-z0-9]/g, '')
+                                        .slice(0, 6)
+                                        .toUpperCase();
+                                      const variantCode = `${s.output.code}-V${fmtCode}`.slice(0, 24);
+                                      const created = deriveVariantFromOutput(
+                                        s.output.id,
+                                        variantCode,
+                                        `${s.output.name} (Variante ${totaliaModalFormat.code || totaliaModalFormat.internalCode})`
+                                      );
+                                      setTotaliaModalFormat(null);
+                                      if (created) openOutputInBuilder(created.id, 1);
+                                    }}
+                                    className="px-2.5 py-1 rounded border border-purple-300 bg-purple-50 text-purple-900 text-[11px] font-bold hover:bg-purple-100 cursor-pointer"
+                                  >
+                                    Crear variante
+                                  </button>
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const fmt = totaliaModalFormat;
-                                  setTotaliaModalFormat(null);
-                                  handleOpenAssociateModal(fmt);
-                                  setAssocOutputId(s.output.id);
-                                }}
-                                className="px-2.5 py-1 rounded bg-[#1E4E8C] text-white text-[11px] font-bold hover:bg-[#163A69] shrink-0 cursor-pointer"
-                              >
-                                Asociar esta salida
-                              </button>
                             </div>
                           ))
                         )}

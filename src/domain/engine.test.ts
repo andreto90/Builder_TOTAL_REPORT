@@ -35,6 +35,16 @@ import {
   formatMatchesOrganism,
   getCompatibleTransmissionsForFormat,
   buildWizardAssociationRecords,
+  areOutputsInSameLogicalFamily,
+  resolveExactOutputForAssociation,
+  validateVersionAdoptionInAssociation,
+  findSimilarReusableOutputs,
+  buildVariantInheritanceSpec,
+  validateVariantNormativeProtection,
+  validateVariantIntegrity,
+  compareVariantWithBaseVersion,
+  applyNewBaseToVariant,
+  isRegulatoryConfiguredOutput,
 } from './engine';
 import {
   AMERICAS_AND_EUROPE_COUNTRIES,
@@ -44,7 +54,11 @@ import {
 } from './jurisdictionsCatalog';
 import {
   NormativeAnnexInterpretation,
+  applyAcceptedNormativeDiffToRevision,
   buildConfiguredOutputFromInterpretation,
+  compareInterpretationWithExistingOutput,
+  createNormativeSourceDocFromInterpretation,
+  mapEvidenceLevelToSupportState,
   resolveCanonicalCountry,
   validateAnnexUploadFile,
 } from './annexInterpreterTypes';
@@ -64,6 +78,7 @@ import {
   INITIAL_CONFIGURED_OUTPUTS,
   INITIAL_DAQUE_PROFILES,
   INITIAL_DATA_CONTRACTS,
+  INITIAL_DELIVERY_CHANNELS,
   INITIAL_EXECUTION_RUNS,
   INITIAL_OUTPUT_TYPES,
   INITIAL_RECEIVING_ORGANISMS,
@@ -2017,11 +2032,1915 @@ test('Colombia catalog includes comprehensive real formats across all Colombian 
   }
 });
 
+test('Scenario 1: Version adoption updates configuredOutputId and configuredOutputVersion unequivocally, executes v2.2 on adopted consumer while preserving v2.1 on other consumers, and blocks non-existent versions', () => {
+  const rawBase = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  const baseV21: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(rawBase)),
+    version: '2.1',
+    status: 'Publicada',
+  };
+  assert.equal(baseV21.version, '2.1');
+  assert.equal(baseV21.status, 'Publicada');
 
+  // Create revision v2.2 in Borrador
+  const revV22Draft: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(baseV21)),
+    id: 'OUT-CSV-DEMO-A-REV-2_2-TEST',
+    version: '2.2',
+    status: 'Borrador',
+    baseOutputId: baseV21.id,
+    derivationType: 'Revisión',
+    composition: {
+      ...baseV21.composition,
+      fileNamePattern: 'REPORTE_{entidad}_{formato}_{periodo}_V22.csv',
+    },
+  };
 
+  const baseOutputs = INITIAL_CONFIGURED_OUTPUTS.map((o) =>
+    o.id === 'OUT-CSV-DEMO-A' ? baseV21 : o
+  );
+  const outputsWithDraftRev = [revV22Draft, ...baseOutputs];
+  const initialAssocsV21 = INITIAL_ASSOCIATIONS.map((a) =>
+    a.configuredOutputId === 'OUT-CSV-DEMO-A'
+      ? { ...a, configuredOutputVersion: '2.1' }
+      : a
+  );
+  const [assoc1, assoc2] = initialAssocsV21.filter(
+    (a) => a.configuredOutputId === 'OUT-CSV-DEMO-A' && a.status === 'Activa'
+  );
+  assert.equal(assoc1.configuredOutputId, 'OUT-CSV-DEMO-A');
+  assert.equal(assoc1.configuredOutputVersion, '2.1');
+  assert.equal(assoc2.configuredOutputId, 'OUT-CSV-DEMO-A');
+  assert.equal(assoc2.configuredOutputVersion, '2.1');
 
+  // 1. Attempting to adopt v2.2 while still in Borrador into an Activa association MUST be blocked
+  const blockedDraftAdoption = validateVersionAdoptionInAssociation({
+    association: assoc1,
+    newVersion: '2.2',
+    targetOutputId: revV22Draft.id,
+    configuredOutputs: outputsWithDraftRev,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    existingAssociations: initialAssocsV21,
+  });
+  assert.equal(blockedDraftAdoption.canAdopt, false);
+  assert.equal(
+    blockedDraftAdoption.blockers.some((b) => b.includes('Borrador')),
+    true
+  );
 
+  // 2. Attempting to adopt an unrelated output with different logical identity MUST be blocked
+  const unrelatedXml = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-XML-MOVIMIENTOS')!;
+  const blockedIdentityAdoption = validateVersionAdoptionInAssociation({
+    association: assoc1,
+    newVersion: unrelatedXml.version,
+    targetOutputId: unrelatedXml.id,
+    configuredOutputs: outputsWithDraftRev,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    existingAssociations: initialAssocsV21,
+  });
+  assert.equal(blockedIdentityAdoption.canAdopt, false);
+  assert.equal(
+    blockedIdentityAdoption.blockers.some((b) => b.includes('identidad lógica')),
+    true
+  );
 
+  // 3. Publish v2.2 and verify adoption succeeds, identifying assoc2 as preserved consumer
+  const revV22Published: ConfiguredOutput = {
+    ...revV22Draft,
+    status: 'Publicada',
+  };
+  const outputsWithPublishedRev = [revV22Published, ...baseOutputs];
 
+  const validAdoption = validateVersionAdoptionInAssociation({
+    association: assoc1,
+    newVersion: '2.2',
+    targetOutputId: revV22Published.id,
+    configuredOutputs: outputsWithPublishedRev,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    existingAssociations: initialAssocsV21,
+  });
+  assert.equal(validAdoption.canAdopt, true);
+  assert.equal(validAdoption.targetOutput?.id, revV22Published.id);
+  assert.equal(validAdoption.targetOutput?.version, '2.2');
+  assert.equal(
+    validAdoption.preservedConsumers.some((c) => c.id === assoc2.id),
+    true
+  );
 
+  // 4. Apply adoption on assoc1 (updating both configuredOutputId and configuredOutputVersion)
+  const updatedAssociations = initialAssocsV21.map((a) =>
+    a.id === assoc1.id
+      ? {
+          ...a,
+          configuredOutputId: validAdoption.targetOutput!.id,
+          configuredOutputVersion: validAdoption.targetOutput!.version,
+        }
+      : a
+  );
+
+  const updatedAssoc1 = updatedAssociations.find((a) => a.id === assoc1.id)!;
+  const untouchedAssoc2 = updatedAssociations.find((a) => a.id === assoc2.id)!;
+
+  assert.equal(updatedAssoc1.configuredOutputId, 'OUT-CSV-DEMO-A-REV-2_2-TEST');
+  assert.equal(updatedAssoc1.configuredOutputVersion, '2.2');
+  assert.equal(untouchedAssoc2.configuredOutputId, 'OUT-CSV-DEMO-A');
+  assert.equal(untouchedAssoc2.configuredOutputVersion, '2.1');
+
+  // 5. Verify execution resolution: assoc1 resolves and executes v2.2; assoc2 resolves and executes v2.1
+  const resolved1 = resolveExactOutputForAssociation(updatedAssoc1, outputsWithPublishedRev);
+  const resolved2 = resolveExactOutputForAssociation(untouchedAssoc2, outputsWithPublishedRev);
+  assert.equal(resolved1.output?.id, 'OUT-CSV-DEMO-A-REV-2_2-TEST');
+  assert.equal(resolved1.output?.version, '2.2');
+  assert.equal(resolved2.output?.id, 'OUT-CSV-DEMO-A');
+  assert.equal(resolved2.output?.version, '2.1');
+
+  const csvType = INITIAL_OUTPUT_TYPES.find((t) => t.id === baseV21.outputTypeId)!;
+  const contract = INITIAL_DATA_CONTRACTS.find((c) => c.id === baseV21.dataContractId)!;
+  const fmt1 = INITIAL_REGULATORY_FORMATS.find((f) => f.id === updatedAssoc1.formatId)!;
+  const fmt2 = INITIAL_REGULATORY_FORMATS.find((f) => f.id === untouchedAssoc2.formatId)!;
+
+  const artifact1 = generateOutputArtifact({
+    output: resolved1.output!,
+    outputType: csvType,
+    contract,
+    allContracts: INITIAL_DATA_CONTRACTS,
+    context: {
+      entidad: 'Entidad_DEMO',
+      formato: fmt1.code,
+      periodo: '2026-11',
+      version: resolved1.output!.version,
+    },
+    entidad: 'Entidad DEMO',
+  });
+  const artifact2 = generateOutputArtifact({
+    output: resolved2.output!,
+    outputType: csvType,
+    contract,
+    allContracts: INITIAL_DATA_CONTRACTS,
+    context: {
+      entidad: 'Entidad_DEMO',
+      formato: fmt2.code,
+      periodo: '2026-11',
+      version: resolved2.output!.version,
+    },
+    entidad: 'Entidad DEMO',
+  });
+
+  assert.equal(artifact1.fileName.includes('_V22.csv'), true);
+  assert.equal(artifact2.fileName.includes('_V22.csv'), false);
+
+  // 6. Verify that an association pointing to a non-existent version NEVER falls back silently to v2.1
+  const brokenVersionAssoc = {
+    ...assoc1,
+    configuredOutputVersion: '9.9',
+  };
+  const brokenResolution = resolveExactOutputForAssociation(
+    brokenVersionAssoc,
+    outputsWithPublishedRev
+  );
+  assert.equal(brokenResolution.output, null);
+  assert.equal(Boolean(brokenResolution.error?.includes('v9.9')), true);
+});
+
+test('Scenario 2: Custom outputs without associated regulatory format execute independently without inheriting regulatoryFormats[0] or daqueProfiles[0]', () => {
+  const csvType = INITIAL_OUTPUT_TYPES.find((t) => t.family === 'CSV')!;
+  const baseContract = INITIAL_DATA_CONTRACTS.find((c) => c.id === 'DC-CARTERA-01')!;
+
+  // Create a custom output with 0 regulatory format associations and its own validation rule
+  const customOutput = buildQuickOutputDefaults({
+    name: 'Extracto Gerencial Personalizado',
+    outputType: csvType,
+    regulator: NO_REGULATOR_LABEL,
+    jurisdiction: 'Colombia',
+    overrideCode: 'SAL-GERENCIAL-CUSTOM-01',
+    responsibleUser: 'Implementador técnico / regulatorio',
+  });
+
+  // Map field to 'saldo' and add a custom output validation rule
+  customOutput.dataContractId = baseContract.id;
+  customOutput.fields = [
+    {
+      ...INITIAL_CONFIGURED_OUTPUTS[0].fields[1],
+      id: 'FLD-CUST-OBL',
+      technicalName: 'id_obligacion',
+      label: 'Obligación',
+      order: 1,
+    },
+    {
+      ...INITIAL_CONFIGURED_OUTPUTS[0].fields[3],
+      id: 'FLD-CUST-SALDO',
+      technicalName: 'saldo_reportado',
+      label: 'Saldo Reportado',
+      order: 2,
+    },
+  ];
+  customOutput.validationRules = [
+    {
+      ...INITIAL_CONFIGURED_OUTPUTS[0].validationRules[0],
+      id: 'RULE-CUST-01',
+      code: 'VAL-CUST-01',
+      name: 'Obligación no vacía',
+      conditionExpression: 'id_obligacion != ""',
+      severity: 'Bloqueante',
+      enabled: true,
+      diagnosticMessage: 'La obligación no puede estar vacía en el extracto personalizado.',
+    },
+  ];
+
+  // Inject a zero balance row in the contract (which DAQUE-PROF-02 would reject if a DAQUE profile were falsely attached)
+  const contractWithZeroBalance = {
+    ...baseContract,
+    executionBatches: (baseContract.executionBatches || []).map((b) => ({
+      ...b,
+      rows: b.rows.map((r, idx) => (idx === 0 ? { ...r, saldo: 0 } : r)),
+    })),
+  };
+
+  const artifact = generateOutputArtifact({
+    output: customOutput,
+    outputType: csvType,
+    contract: contractWithZeroBalance,
+    allContracts: [contractWithZeroBalance],
+    daqueProfile: undefined,
+    entidad: 'Entidad DEMO',
+    context: {
+      entidad: 'Entidad_DEMO',
+      formato: customOutput.code,
+      periodo: '2026-11',
+      version: customOutput.version,
+    },
+  });
+
+  // 1. File name uses customOutput.code ('SAL-GERENCIAL-CUSTOM-01'), NOT 'DEMO-01'
+  assert.equal(artifact.fileName.includes('SAL-GERENCIAL-CUSTOM-01'), true);
+  assert.equal(artifact.fileName.includes('DEMO-01'), false);
+
+  // 2. No DAQUE findings are injected because daqueProfile is undefined
+  assert.equal(
+    artifact.findings.some((f) => f.layer === 'Datos del formato (DAQUE)'),
+    false
+  );
+
+  // 3. Real physical CSV generation succeeds with 0 blocking errors
+  assert.equal(artifact.isRealExecutableGeneration, true);
+  assert.equal(artifact.readinessMatrix.downloadAvailabilityStatus.canDownload, true);
+  assert.equal(artifact.rowsProcessed > 0, true);
+
+  // 4. Existing regulatory generation with format + DAQUE-PROF-02 still applies DAQUE zero-balance rule
+  const regOutput = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  const daqueProf02 = INITIAL_DAQUE_PROFILES.find((d) => d.id === 'DAQUE-PROF-02')!;
+  const regArtifact = generateOutputArtifact({
+    output: regOutput,
+    outputType: csvType,
+    contract: contractWithZeroBalance,
+    allContracts: [contractWithZeroBalance],
+    daqueProfile: daqueProf02,
+    entidad: 'Entidad DEMO',
+    context: {
+      entidad: 'Entidad_DEMO',
+      formato: 'DEMO-02',
+      periodo: '2026-11',
+      version: regOutput.version,
+    },
+  });
+  assert.equal(regArtifact.fileName.includes('DEMO-02'), true);
+  assert.equal(
+    regArtifact.findings.some(
+      (f) => f.layer === 'Datos del formato (DAQUE)' && f.severity === 'Bloqueante'
+    ),
+    true
+  );
+  assert.equal(regArtifact.readinessMatrix.dataValidationStatus.state, 'Bloqueada por DAQUE');
+});
+
+test('Scenario 3: Uniform association validation blocks Borrador/En revisión activation, incompatible family, overlapping active associations, invalid validity, and permits compatible published outputs consistently', () => {
+  const activeFormat = INITIAL_REGULATORY_FORMATS.find((f) => f.id === 'FMT-CO-SFC-239')!;
+  const demoFormat = INITIAL_REGULATORY_FORMATS.find((f) => f.id === 'FMT-DEMO-01')!;
+  const csvType = INITIAL_OUTPUT_TYPES.find((t) => t.family === 'CSV')!;
+  const trn = INITIAL_TRANSMISSION_TYPES.find((t) => t.id === 'TX-ORDINARIO')!;
+  const trnCorr = INITIAL_TRANSMISSION_TYPES.find((t) => t.id === 'TX-CORRECCION')!;
+  const publishedCsv = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+
+  const draftOutput = buildQuickOutputDefaults({
+    name: 'Salida Borrador en Diseño',
+    outputType: csvType,
+    regulator: 'SFC',
+    jurisdiction: 'Colombia',
+    responsibleUser: 'Implementador técnico / regulatorio',
+  });
+  assert.equal(draftOutput.status, 'Borrador');
+
+  const inReviewOutput: ConfiguredOutput = {
+    ...draftOutput,
+    id: 'OUT-CSV-INREVIEW-TEST',
+    code: 'SAL-CSV-ENREV',
+    status: 'En revisión',
+  };
+
+  // 1. Proposing status 'Activa' on a 'Borrador' output in Producción MUST be blocked
+  const activeAttempt = validateAssociationContext({
+    format: activeFormat,
+    transmissionType: trn,
+    configuredOutput: draftOutput,
+    outputType: csvType,
+    country: 'Colombia',
+    existingAssociations: INITIAL_ASSOCIATIONS,
+    proposedStatus: 'Activa',
+    proposedModality: 'Inicial',
+    proposedEnvironment: 'Producción',
+    proposedValidFrom: '2026-01-01',
+    proposedValidTo: 'Abierta',
+  });
+  assert.equal(activeAttempt.isValid, false);
+  assert.equal(activeAttempt.canActivate, false);
+  assert.equal(
+    activeAttempt.blockers.some((b) => b.includes('Salida en borrador no activable')),
+    true
+  );
+
+  // 2. Proposing status 'Activa' on an 'En revisión' output in Producción MUST be blocked
+  const inReviewAttempt = validateAssociationContext({
+    format: activeFormat,
+    transmissionType: trn,
+    configuredOutput: inReviewOutput,
+    outputType: csvType,
+    country: 'Colombia',
+    existingAssociations: INITIAL_ASSOCIATIONS,
+    proposedStatus: 'Activa',
+    proposedModality: 'Inicial',
+    proposedEnvironment: 'Producción',
+    proposedValidFrom: '2026-01-01',
+    proposedValidTo: 'Abierta',
+  });
+  assert.equal(inReviewAttempt.isValid, false);
+  assert.equal(inReviewAttempt.canActivate, false);
+  assert.equal(
+    inReviewAttempt.blockers.some((b) => b.includes('Salida en revisión no activable')),
+    true
+  );
+
+  // 3. Proposing status 'Instalada sin activar' on 'Borrador' is valid for controlled testing
+  const installedAttempt = validateAssociationContext({
+    format: activeFormat,
+    transmissionType: trn,
+    configuredOutput: draftOutput,
+    outputType: csvType,
+    country: 'Colombia',
+    existingAssociations: INITIAL_ASSOCIATIONS,
+    proposedStatus: 'Instalada sin activar',
+    proposedModality: 'Inicial',
+    proposedEnvironment: 'QA',
+    proposedValidFrom: '2026-01-01',
+    proposedValidTo: 'Abierta',
+  });
+  assert.equal(installedAttempt.isValid, true);
+  assert.equal(installedAttempt.canActivate, false);
+  assert.equal(
+    installedAttempt.warnings.some((w) => w.includes('estado "Borrador"')),
+    true
+  );
+
+  // 4. Incompatible technical family MUST be blocked
+  const incompatibleTrn = INITIAL_TRANSMISSION_TYPES.find(
+    (t) => !t.compatibleFamilies.includes('CSV')
+  );
+  if (incompatibleTrn) {
+    const familyAttempt = validateAssociationContext({
+      format: demoFormat,
+      transmissionType: incompatibleTrn,
+      configuredOutput: publishedCsv,
+      outputType: csvType,
+      country: demoFormat.country || demoFormat.jurisdiction,
+      existingAssociations: [],
+      proposedStatus: 'Activa',
+      proposedModality: 'Inicial',
+      proposedEnvironment: 'Producción',
+    });
+    assert.equal(familyAttempt.isValid, false);
+    assert.equal(
+      familyAttempt.blockers.some((b) => b.includes('Incompatibilidad técnica de serialización')),
+      true
+    );
+  }
+
+  // 5. Overlapping active associations MUST be blocked
+  const existingCsvAssoc = INITIAL_ASSOCIATIONS.find(
+    (a) => a.formatId === demoFormat.id && a.transmissionTypeId === trnCorr.id && a.status === 'Activa'
+  )!;
+  const overlapAttempt = validateAssociationContext({
+    format: demoFormat,
+    transmissionType: trnCorr,
+    configuredOutput: publishedCsv,
+    outputType: csvType,
+    country: demoFormat.country || demoFormat.jurisdiction,
+    existingAssociations: INITIAL_ASSOCIATIONS,
+    proposedStatus: 'Activa',
+    proposedModality: existingCsvAssoc.modality,
+    proposedEnvironment: existingCsvAssoc.environment,
+    proposedValidFrom: '2026-06-01',
+    proposedValidTo: 'Abierta',
+  });
+  assert.equal(overlapAttempt.isValid, false);
+  assert.equal(
+    overlapAttempt.blockers.some((b) => b.includes('Conflicto de coincidencia única')),
+    true
+  );
+
+  // 6. Invalid validity range (validTo < validFrom) MUST be blocked
+  const invalidDatesAttempt = validateAssociationContext({
+    format: activeFormat,
+    transmissionType: trn,
+    configuredOutput: publishedCsv,
+    outputType: csvType,
+    country: 'Colombia',
+    existingAssociations: [],
+    proposedStatus: 'Activa',
+    proposedModality: 'Inicial',
+    proposedEnvironment: 'Producción',
+    proposedValidFrom: '2026-12-01',
+    proposedValidTo: '2026-01-01',
+  });
+  assert.equal(invalidDatesAttempt.isValid, false);
+  assert.equal(
+    invalidDatesAttempt.blockers.some((b) => b.includes('Vigencia inválida')),
+    true
+  );
+
+  // 7. Compatible Published output without overlap MUST be allowed and activatable identically across callers
+  const publishedActiveAttempt = validateAssociationContext({
+    format: activeFormat,
+    transmissionType: trn,
+    configuredOutput: publishedCsv,
+    outputType: csvType,
+    country: 'Colombia',
+    existingAssociations: [],
+    proposedStatus: 'Activa',
+    proposedModality: 'Inicial',
+    proposedEnvironment: 'Producción',
+    proposedValidFrom: '2026-01-01',
+    proposedValidTo: 'Abierta',
+  });
+  assert.equal(publishedActiveAttempt.isValid, true);
+  assert.equal(publishedActiveAttempt.canActivate, true);
+  assert.equal(publishedActiveAttempt.blockers.length, 0);
+});
+
+// ============================================================================
+// INCREMENTO 2 — INCORPORACIÓN Y ACTUALIZACIÓN DE NORMATIVIDADES CON TOTALiA®
+// ============================================================================
+
+test('Incremento 2 — Prueba A: Nueva normatividad (organismo + formato nuevos), detección de duplicados, confirmación granular y salida en Borrador vinculada al documento', () => {
+  const newNormInterpretation: NormativeAnnexInterpretation = {
+    sourceFileName: 'Circular_CMF_Chile_F999_ESG_2026.pdf',
+    sourceKind: 'pdf',
+    sourceSha256: 'sha256:cmf999esg2026001',
+    summary: 'Nueva obligación mensual de riesgo climático ESG para bancos en Chile (Formato F-999).',
+    confidenceLevel: 'Alta',
+    detectedDocumentMeta: {
+      documentTitle: 'Circular Técnica ESG F-999',
+      normativeReference: 'Circular N° 2345-2026 CMF',
+      documentVersion: 'v1.0',
+      publicationDate: '2026-10-15',
+      country: 'Chile',
+      regulatorShortOrName: 'Comisión para el Mercado Financiero Chile (CMF-ESG)',
+      formatCode: 'F-999-ESG',
+      formatName: 'Reporte Mensual de Exposición Climática ESG',
+      periodicity: 'Mensual',
+      reportingModality: 'Periódico',
+      applicableEntityTypes: ['Bancos comerciales', 'Cooperativas de ahorro y crédito'],
+    },
+    suggestedOutputConfig: {
+      outputName: 'Reporte ESG F-999 CMF',
+      outputCode: 'OUT-CMF-F999-ESG',
+      description: 'Estructura CSV exigida por la Circular N° 2345-2026.',
+      recommendedFamily: 'CSV',
+      encoding: 'UTF-8',
+      fileNamePattern: '{entidad}_F999_{periodo}_v{version}.csv',
+      delimiter: ';',
+      decimalSeparator: '.',
+      includeHeader: true,
+      includeFooter: false,
+      includeControlTotals: true,
+      emptyDatasetPolicy: 'Producir vacío válido',
+      xmlRootElement: '',
+      xmlNamespace: '',
+      hasHeaderRecord: false,
+      hasFooterControlRecord: false,
+    },
+    suggestedFields: [
+      {
+        technicalName: 'rut_entidad',
+        label: 'RUT Entidad Reportante',
+        description: 'Identificador tributario de la entidad',
+        recordSection: 'Detalle',
+        dataType: 'Texto',
+        length: 12,
+        formatMask: '99999999-X',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 4, Tabla 1, fila 1',
+        evidenceNote: 'Exigido literalmente en la Tabla 1 de cabecera operativa.',
+      },
+      {
+        technicalName: 'emisiones_financiadas_tco2',
+        label: 'Emisiones Financiadas (tCO2e)',
+        description: 'Toneladas de CO2 equivalente asociadas a cartera',
+        recordSection: 'Detalle',
+        dataType: 'Decimal',
+        length: 18,
+        precision: 18,
+        scale: 2,
+        formatMask: '0.00',
+        paddingChar: 'Ninguno',
+        alignment: 'Derecha',
+        required: true,
+        defaultValue: '0.00',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 5, Tabla 1, fila 2',
+        evidenceNote: 'Numeral 3.2: decimal con dos posiciones separadas por punto.',
+      },
+      {
+        technicalName: 'observacion_opcional',
+        label: 'Observación Interna Opcional',
+        description: 'Campo auxiliar sugerido por IA',
+        recordSection: 'Detalle',
+        dataType: 'Texto',
+        length: 100,
+        formatMask: 'Alfanumérico',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: false,
+        defaultValue: '',
+        evidenceLevel: 'Inferido',
+        documentLocation: 'No especificada en el documento',
+        evidenceNote: 'Campo inferido por conveniencia operativa.',
+      },
+    ],
+    suggestedValidations: [
+      {
+        name: 'Emisiones financiadas no negativas',
+        layer: 'Datos del formato (DAQUE)',
+        targetFieldTechnicalName: 'emisiones_financiadas_tco2',
+        conditionExpression: 'emisiones_financiadas_tco2 >= 0',
+        severity: 'Bloqueante',
+        diagnosticMessage: 'Las emisiones financiadas no pueden ser negativas.',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 8, Numeral 5.1',
+        evidenceNote: 'Regla bloqueante definida en el numeral 5.1 del anexo.',
+      },
+      {
+        name: 'Validación descartada por usuario',
+        layer: 'Diseño y estructura',
+        targetFieldTechnicalName: 'observacion_opcional',
+        conditionExpression: 'LEN(observacion_opcional) <= 100',
+        severity: 'Advertencia',
+        diagnosticMessage: 'Longitud máxima 100.',
+        evidenceLevel: 'Inferido',
+        documentLocation: 'No especificada en el documento',
+        evidenceNote: 'Inferida.',
+      },
+    ],
+    uninterpretedItems: [
+      {
+        category: 'Transmisión y nomenclatura',
+        aspect: 'Horario límite de transmisión mensual',
+        reason: 'La circular remite a calendario anual separado.',
+        recommendedAction: 'Confirmar fecha de corte con el calendario CMF vigente.',
+      },
+    ],
+  };
+
+  // 1. Duplicate check confirms format F-999-ESG is completely new (no exact duplicate)
+  const dupCheck = checkFormatDuplicateCandidates(INITIAL_REGULATORY_FORMATS, {
+    jurisdiction: 'Chile',
+    regulator: newNormInterpretation.detectedDocumentMeta.regulatorShortOrName,
+    code: 'F-999-ESG',
+    name: newNormInterpretation.detectedDocumentMeta.formatName,
+  });
+  assert.equal(dupCheck.hasExactDuplicate, false);
+
+  // 2. Register NormativeSourceDoc from interpretation
+  const normDoc = createNormativeSourceDocFromInterpretation(newNormInterpretation, {
+    registeredBy: 'Arquitecto Regulatorio',
+    nowDate: '2026-11-20',
+  });
+  assert.equal(normDoc.sha256, 'sha256:cmf999esg2026001');
+  assert.equal(normDoc.jurisdiction, 'Chile');
+  assert.equal(normDoc.fileName, 'Circular_CMF_Chile_F999_ESG_2026.pdf');
+
+  // 3. Apply granular human confirmation: accept fields [0, 1] (reject field [2]), edit field [1] length to 20, accept validation [0] (reject [1])
+  const applied = buildConfiguredOutputFromInterpretation({
+    interpretation: newNormInterpretation,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    existingCodes: INITIAL_CONFIGURED_OUTPUTS.map((o) => o.code),
+    responsibleUser: 'Arquitecto Regulatorio',
+    normativeSourceDoc: normDoc,
+    deliveryChannels: INITIAL_DELIVERY_CHANNELS,
+    selection: {
+      acceptedFieldIndices: [0, 1],
+      acceptedValidationIndices: [0],
+      fieldOverrides: {
+        1: { length: 20, label: 'Emisiones Financiadas Revisadas (tCO2e)' },
+      },
+    },
+  });
+
+  // 4. Verify Borrador status, only accepted items applied, inline override honored, and sourceDocIds linked
+  assert.equal(applied.draft.status, 'Borrador');
+  assert.equal(applied.draft.jurisdiction, 'Chile');
+  assert.equal(applied.draft.fields.length, 2);
+  assert.equal(
+    applied.draft.fields.some((f) => f.technicalName === 'observacion_opcional'),
+    false
+  );
+  const editedField = applied.draft.fields.find(
+    (f) => f.technicalName === 'emisiones_financiadas_tco2'
+  )!;
+  assert.equal(editedField.length, 20);
+  assert.equal(editedField.label, 'Emisiones Financiadas Revisadas (tCO2e)');
+  assert.equal(applied.draft.validationRules.length, 1);
+  assert.equal(applied.draft.sourceDocIds.includes(normDoc.id), true);
+});
+
+test('Incremento 2 — Prueba B: Actualización de normatividad existente detecta diffs Antes vs Después y aplica solo los aceptados en nueva revisión Borrador sin alterar la publicada ni las asociaciones', () => {
+  const publishedBase = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  assert.equal(publishedBase.status, 'Publicada');
+  const originalFieldsSnapshot = JSON.stringify(publishedBase.fields);
+  const originalRulesCount = publishedBase.validationRules.length;
+  const originalSourceDocIds = [...publishedBase.sourceDocIds];
+
+  // Incoming annex updates existing format: modifies nombre_cliente length 50 -> 80, adds codigo_moneda, removes last field, adds 1 validation, changes delimiter ';' -> '|'
+  const existingFields = publishedBase.fields;
+  const firstField = existingFields[0];
+  const secondField = existingFields[1];
+
+  const updateInterpretation: NormativeAnnexInterpretation = {
+    sourceFileName: 'Circular_Actualizacion_2026_v3.pdf',
+    sourceKind: 'pdf',
+    sourceSha256: 'sha256:upd2026v30000001',
+    summary: 'Actualización normativa v3: amplía longitud de segundo campo, agrega codigo_moneda y añade regla de moneda ISO.',
+    confidenceLevel: 'Alta',
+    detectedDocumentMeta: {
+      documentTitle: 'Circular Actualización v3',
+      normativeReference: 'Circular 028-2026',
+      documentVersion: 'v3.0',
+      publicationDate: '2026-11-10',
+      country: publishedBase.jurisdiction,
+      regulatorShortOrName: publishedBase.regulator,
+      formatCode: publishedBase.code,
+      formatName: publishedBase.name,
+      periodicity: 'Mensual',
+      reportingModality: 'Periódico',
+      applicableEntityTypes: ['Bancos'],
+    },
+    suggestedOutputConfig: {
+      outputName: publishedBase.name,
+      outputCode: publishedBase.code,
+      description: publishedBase.description,
+      recommendedFamily: 'CSV',
+      encoding: publishedBase.composition.encoding,
+      fileNamePattern: publishedBase.composition.fileNamePattern,
+      delimiter: '|', // Changed from ';' to '|'
+      decimalSeparator: publishedBase.composition.decimalSeparator,
+      includeHeader: publishedBase.composition.includeHeader,
+      includeFooter: publishedBase.composition.includeFooter,
+      includeControlTotals: publishedBase.composition.includeControlTotals,
+      emptyDatasetPolicy: publishedBase.composition.emptyDatasetPolicy,
+      xmlRootElement: '',
+      xmlNamespace: '',
+      hasHeaderRecord: false,
+      hasFooterControlRecord: false,
+    },
+    suggestedFields: [
+      {
+        technicalName: firstField.technicalName,
+        label: firstField.label,
+        description: firstField.description,
+        recordSection: firstField.recordSection,
+        dataType: firstField.dataType,
+        length: firstField.length,
+        formatMask: firstField.formatMask,
+        paddingChar: firstField.paddingChar,
+        alignment: firstField.alignment,
+        required: firstField.required,
+        defaultValue: firstField.defaultValue,
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 2, Tabla 1, fila 1',
+        evidenceNote: 'Sin cambios respecto a la versión previa.',
+      },
+      {
+        technicalName: secondField.technicalName,
+        label: secondField.label,
+        description: secondField.description,
+        recordSection: secondField.recordSection,
+        dataType: secondField.dataType,
+        length: secondField.length + 30, // Modified length
+        formatMask: secondField.formatMask,
+        paddingChar: secondField.paddingChar,
+        alignment: secondField.alignment,
+        required: !secondField.required, // Modified required flag
+        defaultValue: secondField.defaultValue,
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 2, Tabla 1, fila 2',
+        evidenceNote: 'Ampliación de longitud normativa en 30 caracteres.',
+      },
+      // Keep remaining fields except the very last one to trigger a field_removed diff
+      ...existingFields.slice(2, existingFields.length - 1).map((f, i) => ({
+        technicalName: f.technicalName,
+        label: f.label,
+        description: f.description,
+        recordSection: f.recordSection,
+        dataType: f.dataType,
+        length: f.length,
+        formatMask: f.formatMask,
+        paddingChar: f.paddingChar,
+        alignment: f.alignment,
+        required: f.required,
+        defaultValue: f.defaultValue,
+        evidenceLevel: 'Explícito' as const,
+        documentLocation: `Página 3, fila ${i + 3}`,
+        evidenceNote: 'Sin cambios.',
+      })),
+      {
+        technicalName: 'codigo_moneda_iso',
+        label: 'Código Moneda ISO-4217',
+        description: 'Código alfabético de moneda',
+        recordSection: 'Detalle',
+        dataType: 'Catálogo',
+        length: 3,
+        formatMask: 'AAA',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: true,
+        defaultValue: 'COP',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 4, Numeral 4.1',
+        evidenceNote: 'Nuevo campo obligatorio de moneda.',
+      },
+    ],
+    suggestedValidations: [
+      {
+        name: 'Moneda ISO-4217 obligatoria',
+        layer: 'Datos del formato (DAQUE)',
+        targetFieldTechnicalName: 'codigo_moneda_iso',
+        conditionExpression: 'codigo_moneda_iso IN (COP, USD, EUR)',
+        severity: 'Bloqueante',
+        diagnosticMessage: 'Debe reportar un código ISO-4217 válido.',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 6, Numeral 6.2',
+        evidenceNote: 'Control obligatorio de moneda en Circular 028-2026.',
+      },
+    ],
+    uninterpretedItems: [],
+  };
+
+  // 1. Run before/after comparison
+  const comparison = compareInterpretationWithExistingOutput({
+    interpretation: updateInterpretation,
+    existingOutput: publishedBase,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    deliveryChannels: INITIAL_DELIVERY_CHANNELS,
+  });
+
+  assert.equal(comparison.summaryCounts.fieldsAdded, 1);
+  assert.equal(comparison.summaryCounts.fieldsModified, 1);
+  assert.equal(comparison.summaryCounts.fieldsRemoved, 1);
+  assert.equal(comparison.summaryCounts.structureChanges >= 1, true);
+  assert.equal(comparison.summaryCounts.validationsAdded, 1);
+
+  const addedDiff = comparison.diffs.find((d) => d.category === 'field_added')!;
+  const modifiedDiff = comparison.diffs.find((d) => d.category === 'field_modified')!;
+  const removedDiff = comparison.diffs.find((d) => d.category === 'field_removed')!;
+  const delimiterDiff = comparison.diffs.find(
+    (d) => d.structuralProperty === 'delimiter'
+  )!;
+  const valAddedDiff = comparison.diffs.find((d) => d.category === 'validation_added')!;
+
+  assert.ok(addedDiff && modifiedDiff && removedDiff && delimiterDiff && valAddedDiff);
+
+  // 2. Clone into a new Borrador revision and accept ONLY addedDiff, modifiedDiff, and valAddedDiff (REJECT removedDiff and delimiterDiff)
+  const draftRevision: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(publishedBase)),
+    id: 'OUT-CSV-DEMO-A-REV-1_5-UPD',
+    version: '1.5',
+    status: 'Borrador',
+    baseOutputId: publishedBase.id,
+    derivationType: 'Revisión',
+  };
+
+  const updateDoc = createNormativeSourceDocFromInterpretation(updateInterpretation);
+  const { updatedRevision, appliedCount } = applyAcceptedNormativeDiffToRevision({
+    baseRevisionDraft: draftRevision,
+    interpretation: updateInterpretation,
+    comparison,
+    acceptedDiffIds: [addedDiff.id, modifiedDiff.id, valAddedDiff.id],
+    normativeSourceDoc: updateDoc,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    deliveryChannels: INITIAL_DELIVERY_CHANNELS,
+  });
+
+  assert.equal(appliedCount, 3);
+  assert.equal(updatedRevision.status, 'Borrador');
+  // Accepted field added
+  assert.equal(
+    updatedRevision.fields.some((f) => f.technicalName === 'codigo_moneda_iso'),
+    true
+  );
+  // Accepted field modified
+  const modField = updatedRevision.fields.find(
+    (f) => f.technicalName === secondField.technicalName
+  )!;
+  assert.equal(modField.length, secondField.length + 30);
+  // REJECTED removal preserved the last field
+  const lastOrigField = existingFields[existingFields.length - 1];
+  assert.equal(
+    updatedRevision.fields.some((f) => f.technicalName === lastOrigField.technicalName),
+    true
+  );
+  // REJECTED delimiter change preserved original delimiter
+  assert.equal(updatedRevision.composition.delimiter, publishedBase.composition.delimiter);
+  // Accepted validation added
+  assert.equal(updatedRevision.validationRules.length, originalRulesCount + 1);
+  // Original published version is 100% untouched
+  assert.equal(JSON.stringify(publishedBase.fields), originalFieldsSnapshot);
+  assert.equal(publishedBase.status, 'Publicada');
+  assert.deepEqual(publishedBase.sourceDocIds, originalSourceDocIds);
+  // Consumer associations still point to publishedBase v1.4, not v1.5
+  const impact = analyzeVersionImpact({
+    output: publishedBase,
+    associations: INITIAL_ASSOCIATIONS,
+    formats: INITIAL_REGULATORY_FORMATS,
+    allOutputs: [updatedRevision, ...INITIAL_CONFIGURED_OUTPUTS],
+  });
+  assert.equal(impact.affectedAssociations.length > 0, true);
+  assert.equal(
+    impact.affectedAssociations.every((a) => a.configuredOutputVersion === publishedBase.version),
+    true
+  );
+});
+
+test('Incremento 2 — Prueba C: Evidencia normativa completa (Explícito/Inferido/Contradictorio/Pendiente) en campos y reglas, preservada al crear revisiones', () => {
+  assert.equal(mapEvidenceLevelToSupportState('Explícito'), 'Sustento explícito');
+  assert.equal(mapEvidenceLevelToSupportState('Inferido'), 'Requiere confirmación');
+  assert.equal(mapEvidenceLevelToSupportState('Pendiente'), 'Requiere confirmación');
+  assert.equal(mapEvidenceLevelToSupportState('Contradictorio'), 'Fuentes en conflicto');
+
+  const interp: NormativeAnnexInterpretation = {
+    sourceFileName: 'Instructivo_Trazabilidad_PruebaC.pdf',
+    sourceKind: 'pdf',
+    sourceSha256: 'sha256:pruebac987654321',
+    summary: 'Prueba de trazabilidad documental.',
+    confidenceLevel: 'Alta',
+    detectedDocumentMeta: {
+      documentTitle: 'Instructivo Técnico Trazabilidad',
+      normativeReference: 'Resolución 090-2026',
+      documentVersion: 'v1.0',
+      publicationDate: '2026-11-01',
+      country: 'Colombia',
+      regulatorShortOrName: 'SFC',
+      formatCode: 'F-TRZ-01',
+      formatName: 'Formato Trazabilidad',
+      periodicity: 'Mensual',
+      reportingModality: 'Periódico',
+      applicableEntityTypes: ['Bancos'],
+    },
+    suggestedOutputConfig: {
+      outputName: 'Salida Trazabilidad C',
+      outputCode: 'OUT-TRZ-C',
+      description: 'Prueba C',
+      recommendedFamily: 'CSV',
+      encoding: 'UTF-8',
+      fileNamePattern: '{entidad}_TRZ_{periodo}.csv',
+      delimiter: ';',
+      decimalSeparator: '.',
+      includeHeader: true,
+      includeFooter: false,
+      includeControlTotals: false,
+      emptyDatasetPolicy: 'Producir vacío válido',
+      xmlRootElement: '',
+      xmlNamespace: '',
+      hasHeaderRecord: false,
+      hasFooterControlRecord: false,
+    },
+    suggestedFields: [
+      {
+        technicalName: 'id_operacion',
+        label: 'ID Operación',
+        description: 'Identificador único',
+        recordSection: 'Detalle',
+        dataType: 'Texto',
+        length: 20,
+        formatMask: 'Alfanumérico',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 3, Tabla 2, fila 1',
+        evidenceNote: 'Tabla 2 define longitud 20 obligatoria.',
+      },
+      {
+        technicalName: 'tasa_referencia',
+        label: 'Tasa Referencia',
+        description: 'Tasa con conflicto entre página 4 y anexo B',
+        recordSection: 'Detalle',
+        dataType: 'Decimal',
+        length: 10,
+        precision: 10,
+        scale: 4,
+        formatMask: '0.0000',
+        paddingChar: 'Ninguno',
+        alignment: 'Derecha',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Contradictorio',
+        documentLocation: 'Página 4 vs Anexo B',
+        evidenceNote: 'Página 4 pide 4 decimales pero Anexo B indica 2.',
+      },
+    ],
+    suggestedValidations: [
+      {
+        name: 'Identificador de operación obligatorio',
+        layer: 'Diseño y estructura',
+        targetFieldTechnicalName: 'id_operacion',
+        conditionExpression: 'NO_NULO(id_operacion)',
+        severity: 'Bloqueante',
+        diagnosticMessage: 'id_operacion es obligatorio.',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 7, Numeral 4.3',
+        evidenceNote: 'Numeral 4.3 establece bloqueo si id_operacion está vacío.',
+      },
+    ],
+    uninterpretedItems: [],
+  };
+
+  const doc1 = createNormativeSourceDocFromInterpretation(interp);
+  const applied = buildConfiguredOutputFromInterpretation({
+    interpretation: interp,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    existingCodes: [],
+    responsibleUser: 'Auditor Normativo',
+    normativeSourceDoc: doc1,
+  });
+
+  // Field retains sourceDocId, documentLocation, evidenceState, and evidenceSourceRef
+  const fld1 = applied.draft.fields[0];
+  const fld2 = applied.draft.fields[1];
+  assert.equal(fld1.sourceDocId, doc1.id);
+  assert.equal(fld1.documentLocation, 'Página 3, Tabla 2, fila 1');
+  assert.equal(fld1.evidenceState, 'Sustento explícito');
+  assert.equal(fld1.evidenceSourceRef.includes('Página 3, Tabla 2, fila 1'), true);
+  assert.equal(fld2.evidenceState, 'Fuentes en conflicto');
+
+  // Validation rule retains sourceDocId, documentLocation, evidenceState, and evidenceSourceRef
+  const rule1 = applied.draft.validationRules[0];
+  assert.equal(rule1.sourceDocId, doc1.id);
+  assert.equal(rule1.documentLocation, 'Página 7, Numeral 4.3');
+  assert.equal(rule1.evidenceState, 'Sustento explícito');
+  assert.equal(
+    (rule1.evidenceSourceRef || '').includes('Página 7, Numeral 4.3'),
+    true
+  );
+
+  // Creating a subsequent revision preserves doc1 in sourceDocIds AND retains field/rule evidence while appending doc2
+  const doc2 = createNormativeSourceDocFromInterpretation({
+    ...interp,
+    sourceFileName: 'Adenda_PruebaC_v2.pdf',
+    sourceSha256: 'sha256:adendac222222222',
+  });
+  const revBase: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(applied.draft)),
+    id: `${applied.draft.id}-REV-1_1`,
+    version: '1.1',
+    baseOutputId: applied.draft.id,
+    derivationType: 'Revisión',
+  };
+  const comp = compareInterpretationWithExistingOutput({
+    interpretation: {
+      ...interp,
+      sourceFileName: 'Adenda_PruebaC_v2.pdf',
+      suggestedFields: [
+        ...interp.suggestedFields,
+        {
+          technicalName: 'fecha_liquidacion',
+          label: 'Fecha Liquidación',
+          description: 'Nueva fecha en adenda',
+          recordSection: 'Detalle',
+          dataType: 'Fecha',
+          length: 10,
+          formatMask: 'YYYY-MM-DD',
+          paddingChar: 'Ninguno',
+          alignment: 'Izquierda',
+          required: true,
+          defaultValue: '',
+          evidenceLevel: 'Explícito',
+          documentLocation: 'Adenda pág. 1',
+          evidenceNote: 'Campo agregado en adenda.',
+        },
+      ],
+    },
+    existingOutput: applied.draft,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+  });
+  const addDiff = comp.diffs.find((d) => d.category === 'field_added')!;
+  const { updatedRevision } = applyAcceptedNormativeDiffToRevision({
+    baseRevisionDraft: revBase,
+    interpretation: {
+      ...interp,
+      sourceFileName: 'Adenda_PruebaC_v2.pdf',
+      suggestedFields: [
+        ...interp.suggestedFields,
+        {
+          technicalName: 'fecha_liquidacion',
+          label: 'Fecha Liquidación',
+          description: 'Nueva fecha en adenda',
+          recordSection: 'Detalle',
+          dataType: 'Fecha',
+          length: 10,
+          formatMask: 'YYYY-MM-DD',
+          paddingChar: 'Ninguno',
+          alignment: 'Izquierda',
+          required: true,
+          defaultValue: '',
+          evidenceLevel: 'Explícito',
+          documentLocation: 'Adenda pág. 1',
+          evidenceNote: 'Campo agregado en adenda.',
+        },
+      ],
+    },
+    comparison: comp,
+    acceptedDiffIds: [addDiff.id],
+    normativeSourceDoc: doc2,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+  });
+
+  // Both doc1 and doc2 are preserved in sourceDocIds
+  assert.equal(updatedRevision.sourceDocIds.includes(doc1.id), true);
+  assert.equal(updatedRevision.sourceDocIds.includes(doc2.id), true);
+  // Original field & rule kept doc1 traceability; new field has doc2 traceability
+  assert.equal(updatedRevision.fields[0].sourceDocId, doc1.id);
+  assert.equal(updatedRevision.validationRules[0].sourceDocId, doc1.id);
+  const newFld = updatedRevision.fields.find((f) => f.technicalName === 'fecha_liquidacion')!;
+  assert.equal(newFld.sourceDocId, doc2.id);
+  assert.equal(newFld.documentLocation, 'Adenda pág. 1');
+});
+
+test('Incremento 2 — Prueba D: Entrega multiarchivo (Principal + Detalle + Control) con ZIP, firma digital, cifrado y canal en modelo declarativo', () => {
+  const multiFileInterp: NormativeAnnexInterpretation = {
+    sourceFileName: 'Anexo_Multiarchivo_ZIP_Firma_2026.pdf',
+    sourceKind: 'pdf',
+    sourceSha256: 'sha256:multifilezip2026',
+    summary: 'Entrega compuesta de 3 archivos empaquetados en ZIP con firma XAdES y envío SFTP.',
+    confidenceLevel: 'Alta',
+    detectedDocumentMeta: {
+      documentTitle: 'Anexo Técnico Entrega Multiarchivo',
+      normativeReference: 'Circular 044-2026',
+      documentVersion: 'v1.0',
+      publicationDate: '2026-11-05',
+      country: 'Colombia',
+      regulatorShortOrName: 'SFC',
+      formatCode: 'F-MULTI-44',
+      formatName: 'Paquete Consolidado de Cartera y Control',
+      periodicity: 'Mensual',
+      reportingModality: 'Periódico',
+      applicableEntityTypes: ['Establecimientos Bancarios'],
+    },
+    suggestedOutputConfig: {
+      outputName: 'Paquete Multiarchivo F-MULTI-44',
+      outputCode: 'OUT-MULTI-44',
+      description: 'Entrega multiarchivo en ZIP firmado.',
+      recommendedFamily: 'CSV',
+      encoding: 'UTF-8',
+      fileNamePattern: '{entidad}_F44_{periodo}_PRINCIPAL.csv',
+      delimiter: ';',
+      decimalSeparator: '.',
+      includeHeader: true,
+      includeFooter: false,
+      includeControlTotals: true,
+      emptyDatasetPolicy: 'Bloquear generación',
+      xmlRootElement: '',
+      xmlNamespace: '',
+      hasHeaderRecord: false,
+      hasFooterControlRecord: false,
+    },
+    suggestedFields: [
+      {
+        technicalName: 'nit_entidad',
+        label: 'NIT Entidad',
+        description: 'NIT sin dígito de verificación',
+        recordSection: 'Detalle',
+        dataType: 'Texto',
+        length: 12,
+        formatMask: 'Numérico',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Página 2, Tabla 1',
+        evidenceNote: 'Campo obligatorio.',
+      },
+    ],
+    suggestedValidations: [],
+    deliveryRequirements: {
+      isMultiFile: true,
+      packageFiles: [
+        {
+          role: 'Principal',
+          cardinality: '1..1 (Obligatorio)',
+          fileNamePattern: '{entidad}_F44_{periodo}_PRINCIPAL.csv',
+          description: 'Archivo maestro de saldos consolidados',
+          includeInRegulatoryDelivery: true,
+          evidenceNote: 'Numeral 7.1',
+        },
+        {
+          role: 'Detalle',
+          cardinality: '1..N (Segmentable)',
+          fileNamePattern: '{entidad}_F44_{periodo}_DETALLE.csv',
+          description: 'Desagregación por operación',
+          includeInRegulatoryDelivery: true,
+          evidenceNote: 'Numeral 7.2',
+        },
+        {
+          role: 'Control / Resumen',
+          cardinality: '1..1 (Obligatorio)',
+          fileNamePattern: '{entidad}_F44_{periodo}_CONTROL.txt',
+          description: 'Archivo de cifras de control y hash SHA-256',
+          includeInRegulatoryDelivery: true,
+          evidenceNote: 'Numeral 7.3',
+        },
+      ],
+      packaging: 'ZIP',
+      maxPackageSizeMb: 50,
+      digitalSignatureRequired: true,
+      digitalSignatureStandard: 'Firma XAdES-EPES con certificado institucional',
+      encryptionRequired: true,
+      encryptionPolicy: 'PGP / KMS institucional',
+      encryptionDetail: 'Cifrado PGP llave pública del regulador',
+      transmissionChannel: 'SFTP',
+      namingConventionNotes: 'Sin espacios ni acentos; mayúsculas estrictas.',
+      particularRestrictions: [
+        'Ventana de envío hasta el quinto día hábil del mes siguiente',
+        'No comprimir archivos vacíos sin registro de control',
+      ],
+      evidenceLevel: 'Explícito',
+      documentLocation: 'Página 9, Sección 7',
+      evidenceNote: 'Sección 7 especifica ZIP <= 50 MB, firma XAdES, PGP y SFTP.',
+    },
+    uninterpretedItems: [],
+  };
+
+  const applied = buildConfiguredOutputFromInterpretation({
+    interpretation: multiFileInterp,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    existingCodes: [],
+    responsibleUser: 'Arquitecto Regulatorio',
+    deliveryChannels: INITIAL_DELIVERY_CHANNELS,
+  });
+
+  // Verify declarative multi-file & delivery fields populated cleanly
+  assert.equal(applied.draft.composition.packaging, 'ZIP');
+  assert.equal(applied.draft.composition.maxPackageBytes, 50 * 1024 * 1024);
+  assert.equal(applied.draft.composition.packageMembers.length, 3);
+  assert.deepEqual(
+    applied.draft.composition.packageMembers.map((m) => m.role),
+    ['Principal', 'Detalle', 'Control / Resumen']
+  );
+  assert.equal(
+    applied.draft.signatureServiceRef,
+    'Firma XAdES-EPES con certificado institucional'
+  );
+  assert.equal(applied.draft.encryptionPolicy, 'PGP / KMS institucional');
+  const sftpChannel = INITIAL_DELIVERY_CHANNELS.find((c) =>
+    c.protocol.toLowerCase().includes('sftp')
+  );
+  if (sftpChannel) {
+    assert.equal(applied.draft.defaultDeliveryChannelId, sftpChannel.id);
+  }
+  assert.equal(
+    (applied.draft.deliveryConditionsNote || '').includes('Entrega multiarchivo (3 archivo(s)'),
+    true
+  );
+  assert.equal(
+    (applied.draft.deliveryConditionsNote || '').includes('Empaquetado: ZIP (máx. 50 MB)'),
+    true
+  );
+  assert.equal(
+    (applied.draft.deliveryConditionsNote || '').includes('Ventana de envío'),
+    true
+  );
+});
+
+// ============================================================================
+// INCREMENTO 3 — REUTILIZACIÓN INTELIGENTE, HERENCIA Y COMPATIBILIDAD
+// ============================================================================
+
+test('Incremento 3 — Prueba A: Similitud estructural detecta estructuras equivalentes con nombres parcialmente distintos y separa similitud, compatibilidad y equivalencia normativa', () => {
+  const baseCsv = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  assert.ok(baseCsv, 'Seed output OUT-CSV-DEMO-A debe existir');
+
+  // Construct an equivalent CSV structure with partially renamed technical names and another regulator/country
+  const renamedFields: StructureField[] = [
+    {
+      ...baseCsv.fields[0],
+      id: 'Q-F1',
+      technicalName: 'fecha_corte',
+      label: 'Fecha de corte del reporte',
+    },
+    {
+      ...baseCsv.fields[1],
+      id: 'Q-F2',
+      technicalName: 'id_obligacion',
+      label: 'Identificador de obligación',
+    },
+    {
+      ...baseCsv.fields[2],
+      id: 'Q-F3',
+      technicalName: 'razon_social',
+      label: 'Nombre o razón social del titular',
+    },
+    {
+      ...baseCsv.fields[3],
+      id: 'Q-F4',
+      technicalName: 'saldo_capital',
+      label: 'Importe de saldo de capital',
+    },
+  ];
+
+  const report = findSimilarReusableOutputs({
+    query: {
+      name: 'Reporte de Cartera Mensual Equivalente',
+      purpose: 'Entrega CSV mensual de saldos de cartera de crédito',
+      jurisdiction: 'Perú',
+      regulator: 'SBS Perú',
+      family: 'CSV',
+      composition: {
+        encoding: baseCsv.composition.encoding,
+        delimiter: baseCsv.composition.delimiter,
+        decimalSeparator: baseCsv.composition.decimalSeparator,
+        includeHeader: baseCsv.composition.includeHeader,
+      },
+      fields: renamedFields,
+      validationRules: baseCsv.validationRules,
+    },
+    configuredOutputs: INITIAL_CONFIGURED_OUTPUTS,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    associations: INITIAL_ASSOCIATIONS,
+    formats: INITIAL_REGULATORY_FORMATS,
+    dataContracts: INITIAL_DATA_CONTRACTS,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+  });
+
+  assert.equal(report.semanticAnalysisMode, 'Determinista estructural');
+  assert.ok(report.candidates.length >= 1, 'Debe detectar al menos una salida candidata');
+
+  const csvCandidate = report.candidates.find((c) => c.output.id === 'OUT-CSV-DEMO-A');
+  assert.ok(csvCandidate, 'Debe detectar OUT-CSV-DEMO-A pese a nombres parcialmente distintos');
+  assert.equal(csvCandidate.similarityScore >= 65, true, `Similitud esperada >= 65%, obtenida ${csvCandidate.similarityScore}%`);
+  assert.equal(csvCandidate.matchedFields.length >= 3, true, 'Debe emparejar al menos 3 de 4 campos renombrados');
+  assert.equal(
+    csvCandidate.matchedFields.some((mf) => mf.queryFieldName === 'fecha_corte' && mf.candidateFieldName === 'fecha'),
+    true,
+    'Debe emparejar semánticamente fecha_corte con fecha'
+  );
+  assert.equal(
+    csvCandidate.matchedFields.some((mf) => mf.queryFieldName === 'saldo_capital' && mf.candidateFieldName === 'importe'),
+    true,
+    'Debe emparejar semánticamente saldo_capital con importe'
+  );
+
+  // Clear separation: high similarity + technical compatibility does NOT imply normative equivalence across different regulator/jurisdiction
+  assert.notEqual(
+    csvCandidate.normativeEquivalence,
+    'Equivalente (mismo organismo y formato)',
+    'Alta similitud entre distinto regulador/jurisdicción no puede declarar equivalencia normativa automática'
+  );
+  assert.equal(csvCandidate.matches.length > 0, true);
+  assert.equal(csvCandidate.differences.length > 0, true);
+  assert.equal(csvCandidate.operationAlternatives.length, 5, 'Debe explicar las 5 alternativas de reutilización');
+
+  // Verify generateTotaliaFormatRecommendations also integrates structuralAnalysis cleanly
+  const csvAssoc = INITIAL_ASSOCIATIONS.find((a) => a.configuredOutputId === 'OUT-CSV-DEMO-A')!;
+  const targetFormat = INITIAL_REGULATORY_FORMATS.find((f) => f.id === csvAssoc.formatId)!;
+  assert.ok(targetFormat, 'Debe existir el formato regulatorio CSV asociado a OUT-CSV-DEMO-A');
+  const totaliaRec = generateTotaliaFormatRecommendations({
+    format: targetFormat,
+    configuredOutputs: INITIAL_CONFIGURED_OUTPUTS,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+    associations: INITIAL_ASSOCIATIONS,
+    dataContracts: INITIAL_DATA_CONTRACTS,
+    allFormats: INITIAL_REGULATORY_FORMATS,
+  });
+  assert.ok(totaliaRec.similarityReport);
+  assert.ok(totaliaRec.reusableOutputs.length > 0);
+  assert.ok(totaliaRec.reusableOutputs[0].structuralAnalysis);
+});
+
+test('Incremento 3 — Prueba B: Reutilización desde TOTALiA® presenta candidata existente antes de crear nueva salida', () => {
+  const annexInterp: NormativeAnnexInterpretation = {
+    sourceFileName: 'Anexo_Cartera_Consolidada_2026.pdf',
+    sourceKind: 'pdf',
+    summary: 'Anexo técnico CSV para reporte consolidado de obligaciones de cartera.',
+    confidenceLevel: 'Alta',
+    detectedDocumentMeta: {
+      documentTitle: 'Anexo Técnico Cartera Consolidada',
+      normativeReference: 'Circular Externa 099-2026',
+      country: 'Colombia',
+      regulatorShortOrName: 'SFC',
+      formatCode: 'F-999-DEMO',
+      formatName: 'Reporte Consolidado de Cartera',
+      periodicity: 'Mensual',
+      reportingModality: 'Periódico',
+      applicableEntityTypes: ['Establecimientos Bancarios'],
+    },
+    suggestedOutputConfig: {
+      outputName: 'Reporte Consolidado Cartera SFC',
+      outputCode: 'SFC-CART-999',
+      description: 'Salida CSV delimitada por punto y coma con fecha, identificador, nombre e importe.',
+      recommendedFamily: 'CSV',
+      encoding: 'UTF-8',
+      fileNamePattern: '{entidad}_F999_{periodo}.csv',
+      delimiter: ';',
+      decimalSeparator: ',',
+      includeHeader: true,
+      includeFooter: false,
+      includeControlTotals: false,
+      emptyDatasetPolicy: 'Bloquear generación',
+      xmlRootElement: '',
+      xmlNamespace: '',
+      hasHeaderRecord: true,
+      hasFooterControlRecord: false,
+    },
+    suggestedFields: [
+      {
+        technicalName: 'fecha_corte',
+        label: 'Fecha de Corte',
+        description: 'Fecha de corte en formato dd-MM-yyyy',
+        recordSection: 'Detalle',
+        dataType: 'Fecha',
+        length: 10,
+        formatMask: 'dd-MM-yyyy',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Pág. 1',
+        evidenceNote: 'Numeral 2.1',
+      },
+      {
+        technicalName: 'identificador',
+        label: 'ID Obligación',
+        description: 'Identificador numérico con ceros a la izquierda',
+        recordSection: 'Detalle',
+        dataType: 'Texto',
+        length: 6,
+        formatMask: '000000',
+        paddingChar: '0',
+        alignment: 'Derecha',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Pág. 1',
+        evidenceNote: 'Numeral 2.2',
+      },
+      {
+        technicalName: 'nombre_cliente',
+        label: 'Nombre Cliente',
+        description: 'Razón social o nombre completo',
+        recordSection: 'Detalle',
+        dataType: 'Texto',
+        length: 60,
+        formatMask: '',
+        paddingChar: 'Ninguno',
+        alignment: 'Izquierda',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Pág. 2',
+        evidenceNote: 'Numeral 2.3',
+      },
+      {
+        technicalName: 'importe_saldo',
+        label: 'Saldo Importe',
+        description: 'Valor de saldo decimal con coma',
+        recordSection: 'Detalle',
+        dataType: 'Decimal',
+        length: 18,
+        precision: 18,
+        scale: 2,
+        formatMask: '0,00',
+        paddingChar: 'Ninguno',
+        alignment: 'Derecha',
+        required: true,
+        defaultValue: '',
+        evidenceLevel: 'Explícito',
+        documentLocation: 'Pág. 2',
+        evidenceNote: 'Numeral 2.4',
+      },
+    ],
+    suggestedValidations: [],
+    uninterpretedItems: [],
+  };
+
+  const applied = buildConfiguredOutputFromInterpretation({
+    interpretation: annexInterp,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    existingCodes: INITIAL_CONFIGURED_OUTPUTS.map((o) => o.code),
+    responsibleUser: 'Analista Normativo',
+    deliveryChannels: INITIAL_DELIVERY_CHANNELS,
+  });
+
+  // Before creating a new output, run similarity search with TOTALiA® semantic complement
+  const similarity = findSimilarReusableOutputs({
+    query: {
+      name: applied.draft.name,
+      purpose: applied.draft.purpose,
+      jurisdiction: applied.draft.jurisdiction,
+      regulator: applied.draft.regulator,
+      outputTypeId: applied.draft.outputTypeId,
+      family: 'CSV',
+      composition: applied.draft.composition,
+      fields: applied.draft.fields,
+      validationRules: applied.draft.validationRules,
+    },
+    configuredOutputs: INITIAL_CONFIGURED_OUTPUTS,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    associations: INITIAL_ASSOCIATIONS,
+    formats: INITIAL_REGULATORY_FORMATS,
+    dataContracts: INITIAL_DATA_CONTRACTS,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+    semanticNoteFromTotalia: `Complemento semántico TOTALiA® (${annexInterp.sourceFileName}): estructura CSV de cartera.`,
+  });
+
+  assert.equal(similarity.semanticAnalysisMode, 'Determinista + complemento TOTALiA®');
+  assert.ok(similarity.topRecommendation, 'TOTALiA® debe presentar una candidata reutilizable');
+  assert.equal(similarity.topRecommendation!.output.id, 'OUT-CSV-DEMO-A');
+  assert.equal(similarity.topRecommendation!.similarityScore >= 70, true);
+  assert.equal(
+    similarity.topRecommendation!.operationAlternatives.some((a) => a.operation === 'associate_by_reference'),
+    true
+  );
+  assert.equal(
+    similarity.topRecommendation!.operationAlternatives.some((a) => a.operation === 'derive_variant'),
+    true
+  );
+});
+
+test('Incremento 3 — Prueba C: Variante heredada conserva referencia base exacta, diferencias explícitas y detecta ciclos/base inexistente', () => {
+  const base = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  assert.ok(base);
+
+  // Derive controlled variant modifying ONLY allowed properties (label of protected field + param field + added auxiliary field)
+  const variantFields: StructureField[] = base.fields.map((f) => {
+    if (f.technicalName === 'fecha') {
+      return { ...JSON.parse(JSON.stringify(f)), label: 'Fecha Corte (Etiqueta Variante)' };
+    }
+    if (f.protectionClass === 'Parametrizable') {
+      return { ...JSON.parse(JSON.stringify(f)), length: f.length + 10 };
+    }
+    return JSON.parse(JSON.stringify(f));
+  });
+  variantFields.push({
+    ...JSON.parse(JSON.stringify(base.fields[2])),
+    id: 'FLD-VAR-EXTRA',
+    order: variantFields.length + 1,
+    technicalName: 'codigo_sucursal_interno',
+    label: 'Código Sucursal Interno',
+    protectionClass: 'Editable',
+    required: false,
+    nullable: true,
+  });
+
+  const variant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(base)),
+    id: 'OUT-VAR-C-01',
+    code: 'DEMO-CE-02-VAR',
+    name: `${base.name} (Variante Sucursal)`,
+    version: '1.0',
+    status: 'Borrador',
+    derivationType: 'Variante autorizada',
+    baseOutputId: base.id,
+    baseOutputVersion: base.version,
+    fields: variantFields,
+  };
+  variant.variantInheritance = buildVariantInheritanceSpec(base, variant, '2026-11-26 10:00');
+
+  assert.equal(variant.variantInheritance.baseOutputId, base.id);
+  assert.equal(variant.variantInheritance.baseOutputVersion, base.version);
+  assert.equal(variant.variantInheritance.normativeProtectionEnforced, true);
+
+  const inheritedCount = variant.variantInheritance.fieldOverrides.filter(
+    (fo) => fo.origin === 'Heredado'
+  ).length;
+  const modifiedCount = variant.variantInheritance.fieldOverrides.filter(
+    (fo) => fo.origin === 'Modificado en variante'
+  ).length;
+  const addedCount = variant.variantInheritance.fieldOverrides.filter(
+    (fo) => fo.origin === 'Agregado en variante'
+  ).length;
+
+  assert.equal(inheritedCount >= 2, true, 'Debe preservar campos heredados sin duplicar cambios');
+  assert.equal(modifiedCount >= 1, true, 'Debe identificar explícitamente los campos modificados en la variante');
+  assert.equal(addedCount, 1, 'Debe identificar explícitamente el campo agregado en la variante');
+
+  const integrityOk = validateVariantIntegrity(
+    variant,
+    [...INITIAL_CONFIGURED_OUTPUTS, variant],
+    INITIAL_OUTPUT_TYPES
+  );
+  assert.equal(integrityOk.isValid, true);
+  assert.equal(integrityOk.hasCycle, false);
+  assert.equal(integrityOk.hasMissingBase, false);
+  assert.equal(integrityOk.resolvedBase?.id, base.id);
+
+  // Missing base reference must be flagged as blocking error
+  const orphanVariant: ConfiguredOutput = {
+    ...variant,
+    id: 'OUT-VAR-ORPHAN',
+    baseOutputId: 'OUT-INEXISTENTE-999',
+    variantInheritance: {
+      ...variant.variantInheritance,
+      baseOutputId: 'OUT-INEXISTENTE-999',
+    },
+  };
+  const missingBaseCheck = validateVariantIntegrity(
+    orphanVariant,
+    [...INITIAL_CONFIGURED_OUTPUTS, orphanVariant],
+    INITIAL_OUTPUT_TYPES
+  );
+  assert.equal(missingBaseCheck.isValid, false);
+  assert.equal(missingBaseCheck.hasMissingBase, true);
+  assert.equal(
+    missingBaseCheck.issues.some((i) => i.code === 'MISSING_BASE' && i.severity === 'Bloqueante'),
+    true
+  );
+
+  // Dependency cycle (A -> B -> A) must be detected and blocked
+  const cycleA: ConfiguredOutput = {
+    ...variant,
+    id: 'OUT-CYCLE-A',
+    code: 'CYCLE-A',
+    baseOutputId: 'OUT-CYCLE-B',
+    variantInheritance: { ...variant.variantInheritance, baseOutputId: 'OUT-CYCLE-B' },
+  };
+  const cycleB: ConfiguredOutput = {
+    ...variant,
+    id: 'OUT-CYCLE-B',
+    code: 'CYCLE-B',
+    baseOutputId: 'OUT-CYCLE-A',
+    variantInheritance: { ...variant.variantInheritance, baseOutputId: 'OUT-CYCLE-A' },
+  };
+  const cycleCheck = validateVariantIntegrity(
+    cycleA,
+    [...INITIAL_CONFIGURED_OUTPUTS, cycleA, cycleB],
+    INITIAL_OUTPUT_TYPES
+  );
+  assert.equal(cycleCheck.isValid, false);
+  assert.equal(cycleCheck.hasCycle, true);
+  assert.equal(
+    cycleCheck.issues.some((i) => i.code === 'CYCLE_DETECTED' && i.severity === 'Bloqueante'),
+    true
+  );
+});
+
+test('Incremento 3 — Prueba D: Protección normativa bloquea alterar/eliminar campos o reglas protegidas en variantes regulatorias, pero NO bloquea salidas personalizadas no regulatorias', () => {
+  const base = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  const protectedField = base.fields.find((f) => f.protectionClass === 'Normativa protegida')!;
+  const protectedRule = base.validationRules.find((r) => r.isNormativeProtected)!;
+  assert.ok(protectedField, 'Debe existir al menos un campo Normativa protegida en OUT-CSV-DEMO-A');
+  assert.ok(protectedRule, 'Debe existir al menos una regla normativa protegida en OUT-CSV-DEMO-A');
+
+  const regVariant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(base)),
+    id: 'OUT-VAR-PROT-01',
+    code: 'DEMO-CE-02-VPROT',
+    name: 'Variante Regulatoria Protegida',
+    version: '1.0',
+    status: 'Borrador',
+    derivationType: 'Variante autorizada',
+    baseOutputId: base.id,
+    baseOutputVersion: base.version,
+  };
+
+  // 1. Mutating protected field structural property (length & required) must be REJECTED
+  const mutatedFieldVariant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(regVariant)),
+    fields: regVariant.fields.map((f) =>
+      f.id === protectedField.id ? { ...f, length: f.length + 5, required: false } : f
+    ),
+  };
+  const fieldCheck = validateVariantNormativeProtection({
+    candidateOutput: mutatedFieldVariant,
+    baseOutput: base,
+  });
+  assert.equal(fieldCheck.allowed, false);
+  assert.equal(fieldCheck.enforced, true);
+  assert.equal(fieldCheck.violations.length >= 1, true);
+  assert.equal(fieldCheck.violations[0].targetName, protectedField.technicalName);
+  assert.equal(
+    fieldCheck.violations[0].requiredProcedure.includes('revisión normativa'),
+    true
+  );
+
+  // 2. Deleting a Normativa protegida field must be REJECTED
+  const deletedFieldVariant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(regVariant)),
+    fields: regVariant.fields.filter((f) => f.id !== protectedField.id),
+  };
+  const deleteCheck = validateVariantNormativeProtection({
+    candidateOutput: deletedFieldVariant,
+    baseOutput: base,
+  });
+  assert.equal(deleteCheck.allowed, false);
+  assert.equal(deleteCheck.violations[0].attemptedAction, 'Eliminar');
+
+  // 3. Disabling or deleting an isNormativeProtected rule must be REJECTED
+  const disabledRuleVariant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(regVariant)),
+    validationRules: regVariant.validationRules.map((r) =>
+      r.id === protectedRule.id ? { ...r, enabled: false } : r
+    ),
+  };
+  const ruleCheck = validateVariantNormativeProtection({
+    candidateOutput: disabledRuleVariant,
+    baseOutput: base,
+  });
+  assert.equal(ruleCheck.allowed, false);
+  assert.equal(ruleCheck.violations[0].targetKind, 'validation');
+  assert.equal(ruleCheck.violations[0].attemptedAction, 'Deshabilitar regla');
+
+  // 4. Allowed modification (only label on protected field) must SUCCEED
+  const allowedLabelVariant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(regVariant)),
+    fields: regVariant.fields.map((f) =>
+      f.id === protectedField.id ? { ...f, label: 'Etiqueta Operativa Permitida' } : f
+    ),
+  };
+  const allowedCheck = validateVariantNormativeProtection({
+    candidateOutput: allowedLabelVariant,
+    baseOutput: base,
+  });
+  assert.equal(allowedCheck.allowed, true);
+  assert.equal(allowedCheck.violations.length, 0);
+
+  // 5. Custom NON-REGULATORY output must NEVER receive artificial regulatory locks
+  const customBase: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(base)),
+    id: 'OUT-CUSTOM-BASE',
+    code: 'CUST-INT-01',
+    name: 'Extracto Interno Personalizado',
+    regulator: NO_REGULATOR_LABEL,
+    purpose: 'Salida personalizada no regulatoria de conciliación interna',
+  };
+  assert.equal(isRegulatoryConfiguredOutput(customBase), false);
+
+  const customVariant: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(customBase)),
+    id: 'OUT-CUSTOM-VAR',
+    code: 'CUST-INT-01-VAR',
+    derivationType: 'Variante autorizada',
+    baseOutputId: customBase.id,
+    baseOutputVersion: customBase.version,
+    fields: customBase.fields.map((f) =>
+      f.id === protectedField.id ? { ...f, length: 50, required: false } : f
+    ),
+  };
+  const customCheck = validateVariantNormativeProtection({
+    candidateOutput: customVariant,
+    baseOutput: customBase,
+  });
+  assert.equal(customCheck.allowed, true, 'Salida personalizada no regulatoria no debe sufrir bloqueos normativos');
+  assert.equal(customCheck.isRegulatoryVariant, false);
+});
+
+test('Incremento 3 — Prueba E: Publicar nueva revisión de base NO altera automáticamente variantes ni asociaciones, y la adopción de base exige comparación explícita', () => {
+  const baseV14 = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  assert.equal(baseV14.version, '1.4');
+
+  // Active associations pointing to base v1.4
+  const activeAssocsBefore = INITIAL_ASSOCIATIONS.filter(
+    (a) => a.configuredOutputId === baseV14.id
+  );
+  assert.ok(activeAssocsBefore.length >= 1, 'Debe haber asociaciones activas sobre OUT-CSV-DEMO-A');
+
+  // Derive variant on v1.4 with custom label + custom auxiliary field
+  const variantV1: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(baseV14)),
+    id: 'OUT-VAR-E-01',
+    code: 'DEMO-CE-02-VARE',
+    name: 'Variante Controlada Prueba E',
+    version: '1.0',
+    status: 'Borrador',
+    derivationType: 'Variante autorizada',
+    baseOutputId: baseV14.id,
+    baseOutputVersion: baseV14.version,
+    fields: [
+      ...baseV14.fields.map((f) =>
+        f.technicalName === 'fecha'
+          ? { ...JSON.parse(JSON.stringify(f)), label: 'Fecha Corte Personalizada E' }
+          : JSON.parse(JSON.stringify(f))
+      ),
+      {
+        ...JSON.parse(JSON.stringify(baseV14.fields[2])),
+        id: 'FLD-VAR-E-AUX',
+        order: baseV14.fields.length + 1,
+        technicalName: 'centro_costo_local',
+        label: 'Centro de Costo Local',
+        protectionClass: 'Editable',
+        required: false,
+        nullable: true,
+      },
+    ],
+  };
+  variantV1.variantInheritance = buildVariantInheritanceSpec(baseV14, variantV1, '2026-11-26 11:00');
+
+  // Publish new base revision v1.5 (adds a new normative field + changes importe length)
+  const baseV15: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(baseV14)),
+    id: 'OUT-CSV-DEMO-A-V15',
+    version: '1.5',
+    status: 'Publicada',
+    derivationType: 'Revisión',
+    baseOutputId: baseV14.id,
+    baseOutputVersion: baseV14.version,
+    fields: [
+      ...baseV14.fields.map((f) =>
+        f.technicalName === 'importe'
+          ? { ...JSON.parse(JSON.stringify(f)), length: 20, precision: 20 }
+          : JSON.parse(JSON.stringify(f))
+      ),
+      {
+        ...JSON.parse(JSON.stringify(baseV14.fields[1])),
+        id: 'FLD-BASE-V15-MONEDA',
+        order: baseV14.fields.length + 1,
+        technicalName: 'codigo_moneda_iso',
+        label: 'Código Moneda ISO',
+        length: 3,
+        protectionClass: 'Normativa protegida',
+        required: true,
+        nullable: false,
+      },
+    ],
+  };
+
+  const catalogWithV15 = [...INITIAL_CONFIGURED_OUTPUTS, baseV15, variantV1];
+
+  // 1. Existing variant and associations remain untouched on v1.4
+  assert.equal(variantV1.baseOutputId, baseV14.id);
+  assert.equal(variantV1.baseOutputVersion, '1.4');
+  for (const assoc of activeAssocsBefore) {
+    assert.equal(assoc.configuredOutputVersion, '1.4');
+    const resolved = resolveExactOutputForAssociation(assoc, catalogWithV15);
+    assert.equal(resolved.output?.id, baseV14.id);
+  }
+
+  // 2. validateVariantIntegrity informs about newerPublishedBase (v1.5) WITHOUT mutating the variant
+  const integrity = validateVariantIntegrity(variantV1, catalogWithV15, INITIAL_OUTPUT_TYPES);
+  assert.equal(integrity.isValid, true);
+  assert.equal(integrity.newerPublishedBase?.id, baseV15.id);
+  assert.equal(integrity.newerPublishedBase?.version, '1.5');
+  assert.equal(
+    integrity.issues.some((i) => i.code === 'NEWER_BASE_AVAILABLE' && i.severity === 'Advertencia'),
+    true
+  );
+
+  // 3. Explicit comparison detects base changes and preserved variant overrides
+  const compatReport = compareVariantWithBaseVersion({
+    variant: variantV1,
+    currentBase: baseV14,
+    candidateNewBase: baseV15,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+  });
+  assert.equal(compatReport.compatible, true);
+  assert.equal(compatReport.candidateBaseVersion, '1.5');
+  assert.equal(
+    compatReport.changes.some((c) => c.target === 'codigo_moneda_iso'),
+    true,
+    'Debe informar el nuevo campo agregado en base v1.5'
+  );
+  assert.equal(
+    compatReport.changes.some((c) => c.target === 'importe'),
+    true,
+    'Debe informar el cambio de longitud en importe'
+  );
+  assert.equal(
+    compatReport.preservedVariantOverrides.some((p) => p.includes('centro_costo_local')),
+    true,
+    'Debe indicar que se conservará el campo auxiliar agregado en la variante'
+  );
+
+  // 4. Explicit adoption updates base reference to v1.5 while preserving allowed variant customizations
+  const adoptedVariant = applyNewBaseToVariant({
+    variant: variantV1,
+    currentBase: baseV14,
+    newBase: baseV15,
+    responsibleUser: 'Arquitecto Regulatorio',
+    nowDate: '2026-11-26',
+    nowDateTime: '2026-11-26 12:00',
+  });
+  assert.equal(adoptedVariant.baseOutputId, baseV15.id);
+  assert.equal(adoptedVariant.baseOutputVersion, '1.5');
+  assert.equal(adoptedVariant.variantInheritance?.baseOutputVersion, '1.5');
+  assert.equal(
+    adoptedVariant.fields.some((f) => f.technicalName === 'codigo_moneda_iso'),
+    true,
+    'Debe incorporar el nuevo campo normativo de base v1.5'
+  );
+  assert.equal(
+    adoptedVariant.fields.find((f) => f.technicalName === 'importe')?.length,
+    20,
+    'Debe actualizar la longitud normativa de importe a 20'
+  );
+  assert.equal(
+    adoptedVariant.fields.find((f) => f.technicalName === 'fecha')?.label,
+    'Fecha Corte Personalizada E',
+    'Debe preservar la etiqueta funcional personalizada en la variante'
+  );
+  assert.equal(
+    adoptedVariant.fields.some((f) => f.technicalName === 'centro_costo_local'),
+    true,
+    'Debe preservar el campo auxiliar agregado en la variante'
+  );
+});
+
+test('Incremento 3 — Prueba F: Reutilización por referencia conserva ID+versión exactos, independencia de contexto DAQUE y no regresión en consumidores', () => {
+  const sharedOutput = INITIAL_CONFIGURED_OUTPUTS.find((o) => o.id === 'OUT-CSV-DEMO-A')!;
+  const sharedAssocs = INITIAL_ASSOCIATIONS.filter(
+    (a) => a.configuredOutputId === sharedOutput.id
+  );
+  assert.equal(sharedAssocs.length >= 2, true, 'OUT-CSV-DEMO-A debe tener al menos 2 asociaciones consumidoras');
+
+  // Verify each association shares the exact same ConfiguredOutput ID+version without duplicating definitions
+  const [assoc1, assoc2] = sharedAssocs;
+  assert.equal(assoc1.configuredOutputId, assoc2.configuredOutputId);
+  assert.equal(assoc1.configuredOutputVersion, assoc2.configuredOutputVersion);
+  assert.notEqual(assoc1.id, assoc2.id);
+
+  // Verify independent context (environment / modality / format / DAQUE profile) validates uniformly via validateAssociationContext
+  const fmt1 = INITIAL_REGULATORY_FORMATS.find((f) => f.id === assoc1.formatId)!;
+  const tx1 = INITIAL_TRANSMISSION_TYPES.find((t) => t.id === assoc1.transmissionTypeId)!;
+  const outType = INITIAL_OUTPUT_TYPES.find((t) => t.id === sharedOutput.outputTypeId)!;
+
+  const ctxCheck = validateAssociationContext({
+    format: fmt1,
+    transmissionType: tx1,
+    configuredOutput: sharedOutput,
+    outputType: outType,
+    entityType: assoc1.entityTypeScope,
+    country: fmt1.country || fmt1.jurisdiction,
+    existingAssociations: INITIAL_ASSOCIATIONS,
+    currentAssociationId: assoc1.id,
+    proposedStatus: assoc1.status === 'Retirada' ? 'Borrador' : assoc1.status,
+    proposedModality: assoc1.modality,
+    proposedEnvironment: assoc1.environment,
+    proposedValidFrom: assoc1.validFrom,
+    proposedValidTo: assoc1.validTo,
+  });
+  assert.equal(ctxCheck.isValid, true);
+
+  // Publishing a revision v1.5 and adopting it ONLY on assoc1 must leave assoc2 strictly on v1.4
+  const rev15: ConfiguredOutput = {
+    ...JSON.parse(JSON.stringify(sharedOutput)),
+    id: 'OUT-CSV-DEMO-A-REV15-F',
+    version: '1.5',
+    status: 'Publicada',
+    derivationType: 'Revisión',
+    baseOutputId: sharedOutput.id,
+    baseOutputVersion: sharedOutput.version,
+  };
+  const allOutputs = [...INITIAL_CONFIGURED_OUTPUTS, rev15];
+
+  const adoptValidation = validateVersionAdoptionInAssociation({
+    association: assoc1,
+    newVersion: '1.5',
+    targetOutputId: rev15.id,
+    configuredOutputs: allOutputs,
+    regulatoryFormats: INITIAL_REGULATORY_FORMATS,
+    transmissionTypes: INITIAL_TRANSMISSION_TYPES,
+    outputTypes: INITIAL_OUTPUT_TYPES,
+    existingAssociations: INITIAL_ASSOCIATIONS,
+  });
+  assert.equal(adoptValidation.canAdopt, true);
+  assert.equal(adoptValidation.targetOutput?.id, rev15.id);
+  assert.equal(
+    adoptValidation.preservedConsumers.some((c) => c.id === assoc2.id),
+    true,
+    'Debe identificar que el consumidor hermano permanece sin modificación automática'
+  );
+});
 

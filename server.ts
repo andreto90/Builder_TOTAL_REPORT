@@ -2,7 +2,10 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { interpretNormativeAnnex } from './server/interpretAnnex.ts';
+import {
+  interpretNormativeAnnex,
+  TotaliaAnnexError,
+} from './server/interpretAnnex.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,37 +27,69 @@ async function startServer() {
   });
 
   app.post('/api/totalia/interpret-annex', async (req, res) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClose);
+
     try {
       const { fileName, mimeType, base64Data, userNotes } = req.body || {};
       if (typeof fileName !== 'string' || typeof base64Data !== 'string') {
         res.status(400).json({
           error:
             'Solicitud inválida: se requieren los campos fileName y base64Data del documento normativo.',
+          code: 'INVALID_INPUT',
+          retryable: false,
+          attempts: 0,
         });
         return;
       }
 
-      const interpretation = await interpretNormativeAnnex({
-        fileName,
-        mimeType: typeof mimeType === 'string' ? mimeType : '',
-        base64Data,
-        userNotes: typeof userNotes === 'string' ? userNotes : undefined,
-      });
+      const interpretation = await interpretNormativeAnnex(
+        {
+          fileName,
+          mimeType: typeof mimeType === 'string' ? mimeType : '',
+          base64Data,
+          userNotes: typeof userNotes === 'string' ? userNotes : undefined,
+        },
+        {
+          signal: abortController.signal,
+        }
+      );
 
-      res.json(interpretation);
+      if (!res.writableEnded) {
+        res.json(interpretation);
+      }
     } catch (error) {
-      const errObj = error as Error & { statusCode?: number };
-      const status =
-        typeof errObj.statusCode === 'number'
-          ? errObj.statusCode
-          : /no soportado|vacío|excede|inválid|adjuntar/i.test(errObj.message)
-          ? 400
-          : 500;
-      res.status(status).json({
+      if (res.writableEnded) return;
+
+      if (error instanceof TotaliaAnnexError) {
+        if (error.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(error.retryAfterSeconds));
+        }
+        res.status(error.statusCode).json({
+          error: error.message,
+          code: error.code,
+          retryable: error.retryable,
+          retryAfterSeconds: error.retryAfterSeconds,
+          attempts: error.attempts,
+          ...(error.details ? { details: error.details } : {}),
+        });
+        return;
+      }
+
+      res.status(500).json({
         error:
-          errObj.message ||
-          'No fue posible interpretar el anexo normativo con TOTALiA®.',
+          'No fue posible completar la interpretación documental con TOTALiA®. Intente nuevamente.',
+        code: 'UPSTREAM_ERROR',
+        retryable: false,
+        attempts: 1,
       });
+    } finally {
+      res.off('close', onClose);
     }
   });
 

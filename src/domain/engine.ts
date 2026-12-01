@@ -10,15 +10,46 @@ import {
   ExecutionRun,
   FormatLifecycleStatus,
   FormatOutputAssociation,
+  NormativeEquivalenceStatus,
+  NormativeProtectionCheckResult,
+  NormativeProtectionViolation,
   OutputType,
   ReceivingOrganismDefinition,
   RegulatoryFormat,
+  ReuseAlternativeSummary,
+  ReuseOperationKind,
+  SimilarityLevel,
   SourceExecutionBatch,
+  StructuralFieldMatchPair,
+  StructuralSimilarityCandidate,
+  StructuralSimilarityReport,
   StructureField,
+  TechnicalCompatibilityStatus,
   TechnicalFamily,
   TransmissionType,
+  VariantBaseChangeItem,
+  VariantBaseCompatibilityReport,
+  VariantComponentInheritanceRef,
+  VariantFieldOverrideRef,
+  VariantInheritanceSpec,
+  VariantIntegrityCheckResult,
+  VariantIntegrityIssue,
 } from './types';
 import { AMERICAS_AND_EUROPE_COUNTRIES } from './jurisdictionsCatalog';
+import {
+  computeCanonicalOutputFingerprint,
+  formatSha256Digest,
+  sha256HexFromBytes,
+} from './cryptoIntegrity';
+import {
+  buildMimeTypeWithCharset,
+  encodeTextToPhysicalBytes,
+  escapeXmlAttribute,
+  escapeXmlText,
+  findIllegalXml10Chars,
+  isValidXmlName,
+  sanitizeXmlName,
+} from './physicalEncoding';
 
 export interface FileNameContext {
   entidad: string;
@@ -1558,6 +1589,10 @@ export function generateOutputArtifact(params: {
   batchCreatedAt?: string;
   artifactGeneratedAt: string;
   batchCompatibilityDetail: string;
+  encodedBytes?: Uint8Array;
+  encoding?: string;
+  byteLength?: number;
+  sha256Hash?: string;
 } {
   const { output, outputType, contract, allContracts = [], daqueProfile, context, entidad } = params;
   const findings: ExecutionFinding[] = [];
@@ -1921,6 +1956,25 @@ export function generateOutputArtifact(params: {
       );
     }
 
+    const csvContent = lines.join('\n');
+    const encodedCsv = encodeTextToPhysicalBytes(csvContent, output.composition.encoding);
+    if (encodedCsv.hasIncompatibleChars) {
+      const sample = encodedCsv.incompatibleChars
+        .slice(0, 5)
+        .map((c) => `"${c.char}" (${c.codePointHex}, línea ${c.line})`)
+        .join(', ');
+      findings.push({
+        id: `F-ENC-ISO-CSV-${output.id}`,
+        code: 'ENC-ISO-INCOMPATIBLE',
+        layer: 'Representación y archivo',
+        severity: 'Bloqueante',
+        location: `Paso 5 · Codificación ${output.composition.encoding}`,
+        description: `Se detectaron ${encodedCsv.incompatibleChars.length} carácter(es) no representable(s) en ${output.composition.encoding}: ${sample}.`,
+        suggestedAction:
+          'Cambie la codificación a UTF-8 o UTF-8 con BOM, o depure los caracteres fuera de ISO-8859-1 en los datos de origen.',
+      });
+    }
+
     const readinessMatrix = computeOutputReadinessMatrix({
       outputType,
       findings,
@@ -1930,11 +1984,15 @@ export function generateOutputArtifact(params: {
 
     return {
       fileName,
-      content: lines.join('\n'),
-      mimeType: 'text/csv;charset=utf-8',
+      content: csvContent,
+      mimeType: buildMimeTypeWithCharset('text/csv', output.composition.encoding),
+      encodedBytes: encodedCsv.bytes,
+      encoding: output.composition.encoding,
+      byteLength: encodedCsv.byteLength,
+      sha256Hash: formatSha256Digest(sha256HexFromBytes(encodedCsv.bytes)),
       isRealExecutableGeneration: resolvedPrimary.hasDataBatch,
       engineNotice: resolvedPrimary.hasDataBatch
-        ? `Generación física real ejecutada por ${outputType.serializationEngine} (${outputType.engineVersion}).`
+        ? `Generación física real ejecutada por ${outputType.serializationEngine} (${outputType.engineVersion}) en ${output.composition.encoding} (${encodedCsv.byteLength} bytes).`
         : `No hay un lote compatible para la entidad y el periodo seleccionados (${effectiveEntity} · ${context.periodo}). Generación física bloqueada.`,
       findings,
       rowsProcessed: rows.length,
@@ -2008,6 +2066,25 @@ export function generateOutputArtifact(params: {
       );
     }
 
+    const txtContent = lines.join('\n');
+    const encodedTxt = encodeTextToPhysicalBytes(txtContent, output.composition.encoding);
+    if (encodedTxt.hasIncompatibleChars) {
+      const sample = encodedTxt.incompatibleChars
+        .slice(0, 5)
+        .map((c) => `"${c.char}" (${c.codePointHex}, línea ${c.line})`)
+        .join(', ');
+      findings.push({
+        id: `F-ENC-ISO-TXT-${output.id}`,
+        code: 'ENC-ISO-INCOMPATIBLE',
+        layer: 'Representación y archivo',
+        severity: 'Bloqueante',
+        location: `Paso 5 · Codificación ${output.composition.encoding}`,
+        description: `Se detectaron ${encodedTxt.incompatibleChars.length} carácter(es) no representable(s) en ${output.composition.encoding}: ${sample}.`,
+        suggestedAction:
+          'Cambie la codificación a UTF-8 o UTF-8 con BOM, o depure los caracteres fuera de ISO-8859-1 en los datos de origen.',
+      });
+    }
+
     const readinessMatrix = computeOutputReadinessMatrix({
       outputType,
       findings,
@@ -2017,11 +2094,15 @@ export function generateOutputArtifact(params: {
 
     return {
       fileName,
-      content: lines.join('\n'),
-      mimeType: 'text/plain;charset=utf-8',
+      content: txtContent,
+      mimeType: buildMimeTypeWithCharset('text/plain', output.composition.encoding),
+      encodedBytes: encodedTxt.bytes,
+      encoding: output.composition.encoding,
+      byteLength: encodedTxt.byteLength,
+      sha256Hash: formatSha256Digest(sha256HexFromBytes(encodedTxt.bytes)),
       isRealExecutableGeneration: resolvedPrimary.hasDataBatch,
       engineNotice: resolvedPrimary.hasDataBatch
-        ? `Generación física real ejecutada por ${outputType.serializationEngine} (${outputType.engineVersion}).`
+        ? `Generación física real ejecutada por ${outputType.serializationEngine} (${outputType.engineVersion}) en ${output.composition.encoding} (${encodedTxt.byteLength} bytes).`
         : `No hay un lote compatible para la entidad y el periodo seleccionados (${effectiveEntity} · ${context.periodo}). Generación física bloqueada.`,
       findings,
       rowsProcessed: rows.length,
@@ -2030,24 +2111,38 @@ export function generateOutputArtifact(params: {
     };
   }
 
-  // Family 3: XML (Real generation)
+  // Family 3: XML (Real generation with strict XML 1.0 escaping & physical byte encoding)
   if (family === 'XML') {
-    const rootEl = outputType.xmlParams?.rootElement || 'ReporteRegulatorio';
+    const rawRootEl = outputType.xmlParams?.rootElement || 'ReporteRegulatorio';
+    if (!isValidXmlName(rawRootEl)) {
+      findings.push({
+        id: `F-XML-ROOT-NAME-${output.id}`,
+        code: 'XML-NAME-INVALID',
+        layer: 'Representación y archivo',
+        severity: 'Bloqueante',
+        location: `Paso 5 · Elemento raíz XML`,
+        description: `El nombre del elemento raíz XML "${rawRootEl}" contiene caracteres inválidos según XML 1.0.`,
+        suggestedAction: 'Configure un identificador XML válido que inicie por letra o guion bajo.',
+      });
+    }
+    const rootEl = sanitizeXmlName(rawRootEl, 'ReporteRegulatorio');
     const ns = outputType.xmlParams?.targetNamespace || 'urn:totalreport:regulatorio:v1';
     const xsd = outputType.xmlParams?.xsdSchemaRef || 'esquema_oficial_v1.xsd';
     const decSep = output.composition.decimalSeparator ?? '.';
 
     const xmlLines: string[] = [
       `<?xml version="1.0" encoding="${output.composition.encoding === 'ISO-8859-1' ? 'ISO-8859-1' : 'UTF-8'}"?>`,
-      `<${rootEl} xmlns="${ns}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="${ns} ${xsd}" entidad="${context.entidad}" formato="${context.formato}" periodo="${context.periodo}" version="${output.version}">`,
+      `<${rootEl} xmlns="${escapeXmlAttribute(ns)}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="${escapeXmlAttribute(ns)} ${escapeXmlAttribute(xsd)}" entidad="${escapeXmlAttribute(context.entidad)}" formato="${escapeXmlAttribute(context.formato)}" periodo="${escapeXmlAttribute(context.periodo)}" version="${escapeXmlAttribute(output.version)}">`,
       `  <Encabezado>`,
-      `    <CodigoEntidad>${context.entidad}</CodigoEntidad>`,
-      `    <CodigoFormato>${context.formato}</CodigoFormato>`,
-      `    <PeriodoCorte>${context.periodo}</PeriodoCorte>`,
+      `    <CodigoEntidad>${escapeXmlText(context.entidad)}</CodigoEntidad>`,
+      `    <CodigoFormato>${escapeXmlText(context.formato)}</CodigoFormato>`,
+      `    <PeriodoCorte>${escapeXmlText(context.periodo)}</PeriodoCorte>`,
       `    <TotalRegistros>${rows.length}</TotalRegistros>`,
       `  </Encabezado>`,
       `  <DetalleRegistros>`,
     ];
+
+    const invalidXmlFieldNamesReported = new Set<string>();
 
     rows.forEach((row, rowIdx) => {
       const evalRowMap: Record<string, string> = {};
@@ -2058,15 +2153,48 @@ export function generateOutputArtifact(params: {
         const res = evaluateAndFormatField(field, row, rowIdx, context, decSep, false);
         findings.push(...res.findings);
         evalRowMap[field.technicalName] = res.formatted;
+
+        if (!isValidXmlName(field.technicalName) && !invalidXmlFieldNamesReported.has(field.technicalName)) {
+          invalidXmlFieldNamesReported.add(field.technicalName);
+          findings.push({
+            id: `F-XML-FIELD-NAME-${field.id}`,
+            code: 'XML-NAME-INVALID',
+            layer: 'Representación y archivo',
+            severity: 'Bloqueante',
+            location: `Paso 2 · Campo ${field.technicalName}`,
+            fieldTechnicalName: field.technicalName,
+            description: `El nombre técnico "${field.technicalName}" no es un identificador de nodo/atributo XML 1.0 válido.`,
+            suggestedAction: 'Renombre el campo técnico usando únicamente letras, dígitos, "_", "-" o ".", iniciando por letra o "_".',
+          });
+        }
+        const safeNodeName = sanitizeXmlName(field.technicalName, `Campo_${field.order}`);
+
+        const illegalChars = findIllegalXml10Chars(res.formatted);
+        if (illegalChars.length > 0) {
+          findings.push({
+            id: `F-XML-CTRL-${field.id}-${rowIdx}`,
+            code: 'XML-CTRL-001',
+            layer: 'Representación y archivo',
+            severity: 'Bloqueante',
+            location: `Registro #${rowIdx + 1} · Campo ${field.technicalName}`,
+            fieldTechnicalName: field.technicalName,
+            description: `El valor del campo "${field.technicalName}" contiene ${illegalChars.length} carácter(es) de control inválido(s) para XML 1.0 (${illegalChars
+              .slice(0, 3)
+              .map((c) => c.codePointHex)
+              .join(', ')}).`,
+            suggestedAction: 'Depure los caracteres de control no imprimibles en los datos de origen antes de generar la entrega XML.',
+          });
+        }
+
         if (field.xmlNodeKind === 'Atributo') {
-          attrs.push(`${field.technicalName}="${res.formatted}"`);
+          attrs.push(`${safeNodeName}="${escapeXmlAttribute(res.formatted)}"`);
         } else {
           if (!res.formatted && outputType.xmlParams?.emptyElementHandling === 'xsi:nil="true"') {
-            childNodes.push(`      <${field.technicalName} xsi:nil="true" />`);
+            childNodes.push(`      <${safeNodeName} xsi:nil="true" />`);
           } else if (!res.formatted && outputType.xmlParams?.emptyElementHandling === 'Omitir nodo') {
             // omit
           } else {
-            childNodes.push(`      <${field.technicalName}>${res.formatted}</${field.technicalName}>`);
+            childNodes.push(`      <${safeNodeName}>${escapeXmlText(res.formatted)}</${safeNodeName}>`);
           }
         }
       });
@@ -2091,6 +2219,25 @@ export function generateOutputArtifact(params: {
       );
     }
 
+    const xmlContent = xmlLines.join('\n');
+    const encodedXml = encodeTextToPhysicalBytes(xmlContent, output.composition.encoding);
+    if (encodedXml.hasIncompatibleChars) {
+      const sample = encodedXml.incompatibleChars
+        .slice(0, 5)
+        .map((c) => `"${c.char}" (${c.codePointHex}, línea ${c.line})`)
+        .join(', ');
+      findings.push({
+        id: `F-ENC-ISO-XML-${output.id}`,
+        code: 'ENC-ISO-INCOMPATIBLE',
+        layer: 'Representación y archivo',
+        severity: 'Bloqueante',
+        location: `Paso 5 · Codificación ${output.composition.encoding}`,
+        description: `Se detectaron ${encodedXml.incompatibleChars.length} carácter(es) no representable(s) en ${output.composition.encoding}: ${sample}.`,
+        suggestedAction:
+          'Cambie la codificación a UTF-8 o UTF-8 con BOM, o depure los caracteres fuera de ISO-8859-1 en los datos de origen.',
+      });
+    }
+
     const readinessMatrix = computeOutputReadinessMatrix({
       outputType,
       findings,
@@ -2100,11 +2247,15 @@ export function generateOutputArtifact(params: {
 
     return {
       fileName,
-      content: xmlLines.join('\n'),
-      mimeType: 'application/xml;charset=utf-8',
+      content: xmlContent,
+      mimeType: buildMimeTypeWithCharset('application/xml', output.composition.encoding),
+      encodedBytes: encodedXml.bytes,
+      encoding: output.composition.encoding,
+      byteLength: encodedXml.byteLength,
+      sha256Hash: formatSha256Digest(sha256HexFromBytes(encodedXml.bytes)),
       isRealExecutableGeneration: resolvedPrimary.hasDataBatch,
       engineNotice: resolvedPrimary.hasDataBatch
-        ? `Generación XML real y validación de estructura bien formada ejecutada por ${outputType.serializationEngine}. (La validación criptográfica contra archivo XSD externo se ejecuta en servidor).`
+        ? `Generación XML real con escape estricto XML 1.0 ejecutada por ${outputType.serializationEngine} en ${output.composition.encoding} (${encodedXml.byteLength} bytes). (La validación contra XSD externo se ejecuta en servidor).`
         : `No hay un lote compatible para la entidad y el periodo seleccionados (${effectiveEntity} · ${context.periodo}). Generación física bloqueada.`,
       findings,
       rowsProcessed: rows.length,
@@ -2409,6 +2560,240 @@ export function resolveFormatAssociation(params: {
 }
 
 /**
+ * Determines whether two ConfiguredOutput records share the same logical identity (revision family).
+ * Revisions preserve the same logical code (`code`) and link via `baseOutputId` / `derivationType === 'Revisión'`,
+ * whereas variants and independent duplicates have distinct codes.
+ */
+export function areOutputsInSameLogicalFamily(
+  a: ConfiguredOutput,
+  b: ConfiguredOutput
+): boolean {
+  if (a.id === b.id) return true;
+  if (a.code !== b.code) return false;
+  // Revisions of the same variant stay in the variant's own logical family (linked via previousRevisionId or shared variant code)
+  if (a.previousRevisionId === b.id || b.previousRevisionId === a.id) return true;
+  if (a.previousRevisionId && b.previousRevisionId && a.previousRevisionId === b.previousRevisionId) {
+    return true;
+  }
+  if (a.derivationType === 'Variante autorizada' && b.derivationType === 'Variante autorizada') {
+    return true;
+  }
+  if (a.baseOutputId === b.id || b.baseOutputId === a.id) return true;
+  if (a.baseOutputId && b.baseOutputId && a.baseOutputId === b.baseOutputId) return true;
+  return a.derivationType === 'Revisión' || b.derivationType === 'Revisión';
+}
+
+/**
+ * Resolves the exact ConfiguredOutput record for a FormatOutputAssociation.
+ * Never falls back silently to another version when the requested version does not match.
+ */
+export function resolveExactOutputForAssociation(
+  assoc: FormatOutputAssociation,
+  configuredOutputs: ConfiguredOutput[]
+): {
+  output: ConfiguredOutput | null;
+  error?: string;
+} {
+  const exactByIdAndVersion = configuredOutputs.find(
+    (o) => o.id === assoc.configuredOutputId && o.version === assoc.configuredOutputVersion
+  );
+  if (exactByIdAndVersion) {
+    return { output: exactByIdAndVersion };
+  }
+
+  const byIdOnly = configuredOutputs.find((o) => o.id === assoc.configuredOutputId);
+  if (byIdOnly) {
+    // Check if there is a revision in the same logical family that matches the requested version
+    const exactInFamily = configuredOutputs.find(
+      (o) =>
+        o.version === assoc.configuredOutputVersion &&
+        areOutputsInSameLogicalFamily(o, byIdOnly)
+    );
+    if (exactInFamily) {
+      return { output: exactInFamily };
+    }
+    return {
+      output: null,
+      error: `La asociación "${assoc.code}" solicita la versión v${assoc.configuredOutputVersion} de la salida "${byIdOnly.code}", pero esa versión no existe (el registro referenciado "${assoc.configuredOutputId}" tiene versión v${byIdOnly.version}). No se permite ejecutar silenciosamente otra versión.`,
+    };
+  }
+
+  return {
+    output: null,
+    error: `La salida configurada "${assoc.configuredOutputId}" (v${assoc.configuredOutputVersion}) referenciada por la asociación "${assoc.code}" no existe.`,
+  };
+}
+
+export function resolveAssociationCountryContext(
+  format: RegulatoryFormat,
+  output?: ConfiguredOutput,
+  explicitCountry?: string
+): string {
+  if (explicitCountry && explicitCountry !== 'ALL') {
+    return explicitCountry;
+  }
+  const isMultiRegulatorOutput =
+    !output ||
+    output.jurisdiction === 'Multirregulador' ||
+    (output.regulator || '').toLowerCase().includes('multirregulador');
+  if (isMultiRegulatorOutput) {
+    return format.country || format.jurisdiction;
+  }
+  return output.jurisdiction;
+}
+
+/**
+ * Validates all preconditions before adopting a new output revision in a FormatOutputAssociation:
+ * 1. Logical identity (same output code / revision family)
+ * 2. Exact version existence
+ * 3. Lifecycle status (blocks adopting a Borrador/En revisión/Descontinuada revision on an Activa association)
+ * 4. Technical & regulatory compatibility via validateAssociationContext
+ * 5. Consumer isolation (identifies sibling consumer associations that remain on their current version)
+ */
+export function validateVersionAdoptionInAssociation(params: {
+  association: FormatOutputAssociation;
+  newVersion: string;
+  targetOutputId?: string;
+  configuredOutputs: ConfiguredOutput[];
+  regulatoryFormats: RegulatoryFormat[];
+  transmissionTypes: TransmissionType[];
+  outputTypes: OutputType[];
+  existingAssociations: FormatOutputAssociation[];
+}): {
+  canAdopt: boolean;
+  targetOutput: ConfiguredOutput | null;
+  blockers: string[];
+  warnings: string[];
+  preservedConsumers: FormatOutputAssociation[];
+} {
+  const {
+    association,
+    newVersion,
+    targetOutputId,
+    configuredOutputs,
+    regulatoryFormats,
+    transmissionTypes,
+    outputTypes,
+    existingAssociations,
+  } = params;
+
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+
+  const currentOutput = configuredOutputs.find((o) => o.id === association.configuredOutputId);
+  if (!currentOutput) {
+    blockers.push(
+      `La asociación "${association.code}" referencia una salida base inexistente (${association.configuredOutputId}).`
+    );
+  }
+
+  // Resolve candidate target output by explicit ID + version or within the same logical family
+  let targetOutput: ConfiguredOutput | null = null;
+  if (targetOutputId) {
+    targetOutput =
+      configuredOutputs.find((o) => o.id === targetOutputId && o.version === newVersion) ||
+      configuredOutputs.find((o) => o.id === targetOutputId) ||
+      null;
+  } else if (currentOutput) {
+    targetOutput =
+      configuredOutputs.find(
+        (o) =>
+          o.version === newVersion &&
+          areOutputsInSameLogicalFamily(o, currentOutput)
+      ) || null;
+  }
+
+  if (!targetOutput) {
+    blockers.push(
+      `No existe ninguna revisión con versión v${newVersion} que comparta la identidad lógica de la salida "${currentOutput?.code || association.configuredOutputId}".`
+    );
+  } else {
+    // 1. Verify logical identity
+    if (currentOutput && !areOutputsInSameLogicalFamily(currentOutput, targetOutput)) {
+      blockers.push(
+        `Incompatibilidad de identidad lógica: La salida "${targetOutput.code}" (v${targetOutput.version}) no es una revisión de "${currentOutput.code}" (${currentOutput.id}). Use una nueva asociación si desea cambiar a otra salida independiente o variante.`
+      );
+    }
+
+    // 2. Verify exact version match
+    if (targetOutput.version !== newVersion) {
+      blockers.push(
+        `Discrepancia de versión: Se solicitó adoptar v${newVersion}, pero el registro seleccionado (${targetOutput.id}) corresponde a v${targetOutput.version}.`
+      );
+    }
+
+    // 3. Verify lifecycle status (Borrador/En revisión/Descontinuada cannot be adopted into an Activa operational association)
+    if (association.status === 'Activa') {
+      if (targetOutput.status === 'Borrador') {
+        blockers.push(
+          `Estado no elegible para operación activa: La revisión "${targetOutput.code}" v${targetOutput.version} está en estado "Borrador". Apruebe o publique la revisión antes de adoptarla en la asociación activa "${association.code}".`
+        );
+      } else if (targetOutput.status === 'En revisión') {
+        blockers.push(
+          `Estado pendiente de aprobación: La revisión "${targetOutput.code}" v${targetOutput.version} está "En revisión". Debe pasar a estado "Aprobada" o "Publicada" antes de adoptarse en la asociación activa "${association.code}".`
+        );
+      } else if (targetOutput.status === 'Descontinuada') {
+        blockers.push(
+          `Revisión descontinuada: La versión "${targetOutput.code}" v${targetOutput.version} está "Descontinuada" y no puede adoptarse en la asociación activa "${association.code}".`
+        );
+      }
+    }
+
+    // 4. Verify compatibility via validateAssociationContext
+    const format = regulatoryFormats.find((f) => f.id === association.formatId);
+    const transmissionType = transmissionTypes.find((t) => t.id === association.transmissionTypeId);
+    const outputType = outputTypes.find((t) => t.id === targetOutput!.outputTypeId);
+
+    if (format) {
+      const contextCountry = resolveAssociationCountryContext(format, targetOutput);
+      const proposedStatus =
+        association.status === 'Retirada' ? 'Borrador' : association.status;
+      const ctxValidation = validateAssociationContext({
+        format,
+        transmissionType,
+        configuredOutput: targetOutput,
+        outputType,
+        entityType: association.entityTypeScope,
+        country: contextCountry,
+        existingAssociations,
+        currentAssociationId: association.id,
+        proposedStatus,
+        proposedModality: association.modality,
+        proposedEnvironment: association.environment,
+        proposedValidFrom: association.validFrom,
+        proposedValidTo: association.validTo,
+      });
+
+      if (!ctxValidation.isValid || (association.status === 'Activa' && !ctxValidation.canActivate)) {
+        blockers.push(...ctxValidation.blockers);
+      }
+      warnings.push(...ctxValidation.warnings);
+    } else {
+      blockers.push(`El formato regulatorio (${association.formatId}) asociado a "${association.code}" no existe.`);
+    }
+  }
+
+  // 5. Identify sibling consumer associations that must remain untouched
+  const refOutput = targetOutput || currentOutput;
+  const preservedConsumers = existingAssociations.filter((a) => {
+    if (a.id === association.id) return false;
+    if (!refOutput) return a.configuredOutputId === association.configuredOutputId;
+    const assocOut = configuredOutputs.find((o) => o.id === a.configuredOutputId);
+    return assocOut
+      ? areOutputsInSameLogicalFamily(assocOut, refOutput)
+      : a.configuredOutputId === association.configuredOutputId;
+  });
+
+  return {
+    canAdopt: blockers.length === 0 && targetOutput !== null,
+    targetOutput,
+    blockers,
+    warnings,
+    preservedConsumers,
+  };
+}
+
+/**
  * Analyzes impact of modifying or creating a new version of a shared ConfiguredOutput.
  */
 export function analyzeVersionImpact(params: {
@@ -2416,15 +2801,30 @@ export function analyzeVersionImpact(params: {
   previousFields?: StructureField[];
   associations: FormatOutputAssociation[];
   formats: RegulatoryFormat[];
+  allOutputs?: ConfiguredOutput[];
 }): {
   affectedAssociations: FormatOutputAssociation[];
   affectedFormats: RegulatoryFormat[];
   structuralChanges: string[];
   requiresConsumerReview: boolean;
 } {
-  const { output, previousFields, associations, formats } = params;
-  const affectedAssociations = associations.filter(
-    (a) => a.configuredOutputId === output.id || a.configuredOutputId === output.baseOutputId
+  const { output, previousFields, associations, formats, allOutputs } = params;
+  const familyOutputIds = new Set<string>([output.id]);
+  if (output.derivationType === 'Revisión' && output.baseOutputId) {
+    familyOutputIds.add(output.baseOutputId);
+  }
+  if (output.previousRevisionId) {
+    familyOutputIds.add(output.previousRevisionId);
+  }
+  if (allOutputs) {
+    for (const candidate of allOutputs) {
+      if (areOutputsInSameLogicalFamily(candidate, output)) {
+        familyOutputIds.add(candidate.id);
+      }
+    }
+  }
+  const affectedAssociations = associations.filter((a) =>
+    familyOutputIds.has(a.configuredOutputId)
   );
   const formatIds = new Set(affectedAssociations.map((a) => a.formatId));
   const affectedFormats = formats.filter((f) => formatIds.has(f.id));
@@ -3267,13 +3667,17 @@ export function validateAssociationContext(params: {
     proposedStatus,
     proposedModality,
     proposedEnvironment,
+    proposedValidFrom,
+    proposedValidTo,
   } = params;
 
   const blockers: string[] = [];
   const warnings: string[] = [];
   const pendingChecks: string[] = [];
 
-  // 1. Country match check
+  const isIsoDate = (v?: string): v is string => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v.trim()));
+
+  // 1. Country / jurisdiction match check
   if (country && format.jurisdiction !== country && format.country !== country) {
     blockers.push(
       `Incompatibilidad de país: El formato pertenece a ${format.jurisdiction}, pero el contexto seleccionado es ${country}.`
@@ -3328,33 +3732,73 @@ export function validateAssociationContext(params: {
     pendingChecks.push('Comprobación de serializador técnico y familia de archivo');
   }
 
-  // 4. Output state
+  // 4. Output lifecycle state (Borrador, En revisión, Descontinuada cannot be activated operationally)
   if (configuredOutput) {
-    if (configuredOutput.status === 'Borrador' && proposedStatus === 'Activa') {
-      warnings.push(
-        `La salida "${configuredOutput.code}" está en estado "Borrador". Se recomienda aprobar y publicar la salida antes de activar la entrega en ambiente de Producción.`
-      );
+    if (configuredOutput.status === 'Borrador') {
+      if (proposedStatus === 'Activa') {
+        blockers.push(
+          `Salida en borrador no activable: La salida "${configuredOutput.code}" (v${configuredOutput.version}) está en estado "Borrador" y no puede activarse operativamente como configuración vigente (${proposedEnvironment}). Guarde la asociación como "Borrador" o "Instalada sin activar" para pruebas controladas, o apruebe y publique primero la salida.`
+        );
+      } else {
+        warnings.push(
+          `La salida "${configuredOutput.code}" (v${configuredOutput.version}) está en estado "Borrador". Se vincula como "${proposedStatus}" para diseño y pruebas controladas; requerirá aprobación y publicación antes de activarse como configuración vigente.`
+        );
+      }
+    } else if (configuredOutput.status === 'En revisión') {
+      if (proposedStatus === 'Activa') {
+        blockers.push(
+          `Salida en revisión no activable: La salida "${configuredOutput.code}" (v${configuredOutput.version}) está en estado "En revisión" y no puede activarse operativamente (${proposedEnvironment}). Complete la aprobación y publicación o guárdela como "Instalada sin activar" / "Borrador" para pruebas controladas.`
+        );
+      } else {
+        warnings.push(
+          `La salida "${configuredOutput.code}" (v${configuredOutput.version}) está "En revisión". Se conserva como "${proposedStatus}" hasta su aprobación y publicación.`
+        );
+      }
+    } else if (configuredOutput.status === 'Descontinuada') {
+      if (proposedStatus === 'Activa') {
+        blockers.push(
+          `Salida descontinuada: La salida "${configuredOutput.code}" (v${configuredOutput.version}) está en estado "Descontinuada" y no puede activarse como configuración vigente.`
+        );
+      } else {
+        warnings.push(
+          `La salida "${configuredOutput.code}" (v${configuredOutput.version}) está en estado "Descontinuada".`
+        );
+      }
     }
   } else {
     blockers.push('Debe seleccionar una salida configurada para vincular los datos y la estructura.');
   }
 
-  // 5. Duplicate and overlap prevention
+  // 4b. Validity date range check
+  if (isIsoDate(proposedValidFrom) && isIsoDate(proposedValidTo) && proposedValidTo < proposedValidFrom) {
+    blockers.push(
+      `Vigencia inválida: La fecha de fin de vigencia (${proposedValidTo}) no puede ser anterior a la fecha de inicio (${proposedValidFrom}).`
+    );
+  }
+
+  // 5. Duplicate and overlap prevention (considering format, transmission, modality, environment & validity range)
   if (transmissionType && proposedStatus === 'Activa') {
+    const startA = isIsoDate(proposedValidFrom) ? proposedValidFrom.trim() : '0000-01-01';
+    const endA = isIsoDate(proposedValidTo) ? proposedValidTo.trim() : '9999-12-31';
+
     const conflicting = existingAssociations.find((a) => {
       if (currentAssociationId && a.id === currentAssociationId) return false;
       if (a.status !== 'Activa') return false;
-      return (
+      const sameKey =
         a.formatId === format.id &&
         a.transmissionTypeId === transmissionType.id &&
         a.modality === proposedModality &&
-        a.environment === proposedEnvironment
-      );
+        a.environment === proposedEnvironment;
+      if (!sameKey) return false;
+
+      const startB = isIsoDate(a.validFrom) ? a.validFrom.trim() : '0000-01-01';
+      const endB = isIsoDate(a.validTo) ? a.validTo.trim() : '9999-12-31';
+      return startA <= endB && startB <= endA;
     });
 
     if (conflicting) {
       blockers.push(
-        `Conflicto de coincidencia única: Ya existe una asociación activa (${conflicting.code}) para el formato "${format.code}", modalidad "${proposedModality}" y ambiente "${proposedEnvironment}". Para activar esta asociación, desactive la anterior o guárdela como "Instalada sin activar".`
+        `Conflicto de coincidencia única: Ya existe una asociación activa (${conflicting.code}) para el formato "${format.code}", modalidad "${proposedModality}" y ambiente "${proposedEnvironment}" con vigencia solapada (${conflicting.validFrom || 'Inicio'} a ${conflicting.validTo || 'Abierta'}). Para activar esta asociación, desactive la anterior o guárdela como "Instalada sin activar".`
       );
     }
   }
@@ -3404,6 +3848,9 @@ export function validateAssociationContext(params: {
   const isValid = blockers.length === 0;
   const canActivate =
     isValid &&
+    configuredOutput?.status !== 'Borrador' &&
+    configuredOutput?.status !== 'En revisión' &&
+    configuredOutput?.status !== 'Descontinuada' &&
     format.classificationStatus !== 'Pendiente de clasificación' &&
     format.lifecycleStatus !== 'Inactivo' &&
     format.lifecycleStatus !== 'Borrador' &&
@@ -3435,18 +3882,33 @@ export function generateTotaliaFormatRecommendations(params: {
   outputTypes: OutputType[];
   transmissionTypes: TransmissionType[];
   entityType?: string;
+  referenceOutput?: Partial<ConfiguredOutput>;
+  associations?: FormatOutputAssociation[];
+  dataContracts?: DataContract[];
+  allFormats?: RegulatoryFormat[];
 }): {
   reusableOutputs: Array<{
     output: ConfiguredOutput;
     matchScore: number;
     matchReason: string;
     suggestedTransmissionId: string;
+    structuralAnalysis?: StructuralSimilarityCandidate;
   }>;
   suggestedAction: 'reuse' | 'create_new' | 'validate_classification';
   explanation: string;
   requirementsSummary: string[];
+  similarityReport?: StructuralSimilarityReport;
 } {
-  const { format, configuredOutputs, outputTypes, transmissionTypes } = params;
+  const {
+    format,
+    configuredOutputs,
+    outputTypes,
+    transmissionTypes,
+    referenceOutput,
+    associations = [],
+    dataContracts = [],
+    allFormats,
+  } = params;
 
   if (format.classificationStatus === 'Pendiente de clasificación') {
     return {
@@ -3461,65 +3923,64 @@ export function generateTotaliaFormatRecommendations(params: {
     };
   }
 
+  const defaultTx =
+    transmissionTypes.find((t) => format.enabledTransmissionTypes.includes(t.id)) ||
+    transmissionTypes[0];
+
+  const similarityReport = findSimilarReusableOutputs({
+    query: {
+      name: referenceOutput?.name || format.name,
+      purpose: referenceOutput?.purpose || format.description || format.name,
+      jurisdiction: referenceOutput?.jurisdiction || format.country || format.jurisdiction,
+      regulator: referenceOutput?.regulator || format.regulator,
+      preferredFamilies: format.supportedFamilies?.length
+        ? format.supportedFamilies
+        : defaultTx?.compatibleFamilies,
+      outputTypeId: referenceOutput?.outputTypeId,
+      composition: referenceOutput?.composition,
+      fields: referenceOutput?.fields,
+      validationRules: referenceOutput?.validationRules,
+      defaultDeliveryChannelId: referenceOutput?.defaultDeliveryChannelId,
+      signatureServiceRef: referenceOutput?.signatureServiceRef,
+      encryptionPolicy: referenceOutput?.encryptionPolicy,
+      dataContractId: referenceOutput?.dataContractId,
+    },
+    configuredOutputs,
+    outputTypes,
+    targetFormat: format,
+    transmissionTypes,
+    associations,
+    formats: allFormats && allFormats.length > 0 ? allFormats : [format],
+    dataContracts,
+    minScore: 30,
+  });
+
   const reusableOutputs: Array<{
     output: ConfiguredOutput;
     matchScore: number;
     matchReason: string;
     suggestedTransmissionId: string;
-  }> = [];
-
-  const defaultTx =
-    transmissionTypes.find((t) => format.enabledTransmissionTypes.includes(t.id)) ||
-    transmissionTypes[0];
-
-  configuredOutputs.forEach((output) => {
-    const oType = outputTypes.find((t) => t.id === output.outputTypeId);
-    if (!oType) return;
-
-    let matchScore = 0;
-    const reasons: string[] = [];
-
-    // Country match
-    if (output.jurisdiction === format.jurisdiction || output.jurisdiction === 'Multirregulador') {
-      matchScore += 30;
-      reasons.push(`Jurisdicción compatible (${output.jurisdiction})`);
-    }
-
-    // Family match
-    if (format.supportedFamilies && format.supportedFamilies.includes(oType.family)) {
-      matchScore += 40;
-      reasons.push(`Familia técnica coincide (${oType.family})`);
-    } else if (defaultTx?.compatibleFamilies.includes(oType.family)) {
-      matchScore += 25;
-      reasons.push(`Compatible con canal de transmisión (${oType.family})`);
-    }
-
-    // Status preference
-    if (output.status === 'Publicada' || output.status === 'Aprobada') {
-      matchScore += 20;
-      reasons.push('Versión estable publicada');
-    } else if (output.status === 'Borrador') {
-      matchScore += 10;
-      reasons.push('Estructura en borrador');
-    }
-
-    if (matchScore >= 40) {
-      reusableOutputs.push({
-        output,
-        matchScore,
-        matchReason: reasons.join(' · '),
-        suggestedTransmissionId: defaultTx?.id || 'TX-ORDINARIO',
-      });
-    }
+    structuralAnalysis?: StructuralSimilarityCandidate;
+  }> = similarityReport.candidates.map((cand) => {
+    const reasons = [
+      ...cand.matches.slice(0, 3),
+      `Compatibilidad: ${cand.technicalCompatibility}`,
+      `Equivalencia normativa: ${cand.normativeEquivalence}`,
+    ];
+    return {
+      output: cand.output,
+      matchScore: cand.similarityScore,
+      matchReason: reasons.join(' · '),
+      suggestedTransmissionId: defaultTx?.id || 'TX-ORDINARIO',
+      structuralAnalysis: cand,
+    };
   });
-
-  reusableOutputs.sort((a, b) => b.matchScore - a.matchScore);
 
   const suggestedAction = reusableOutputs.length > 0 ? 'reuse' : 'create_new';
   const explanation =
     reusableOutputs.length > 0
-      ? `TOTALiA® detectó ${reusableOutputs.length} salida(s) configurada(s) potencialmente reutilizable(s) para este formato sin necesidad de rediseñar las columnas.`
-      : `No se encontraron salidas existentes que coincidan con los requerimientos técnicos de este formato. TOTALiA® sugiere crear una nueva salida configurada con plantilla base preseleccionada.`;
+      ? `Evaluación estructural determinista detectó ${reusableOutputs.length} salida(s) candidata(s) para "${format.code || format.name}". Revise similitud, compatibilidad técnica y equivalencia normativa antes de asociar, derivar variante o crear una nueva definición.`
+      : `No se encontraron salidas existentes con similitud estructural o compatibilidad técnica suficiente para este formato. Se sugiere diseñar una nueva salida configurada en Borrador.`;
 
   const requirementsSummary = [
     `Organismo receptor: ${format.regulator}`,
@@ -3534,6 +3995,7 @@ export function generateTotaliaFormatRecommendations(params: {
     suggestedAction,
     explanation,
     requirementsSummary,
+    similarityReport,
   };
 }
 
@@ -4493,7 +4955,7 @@ export function buildQuickOutputDefaults(params: {
 
   const basePattern = `{entidad}_${cleanCode}_{periodo}_v{version}`;
 
-  return {
+  const draftOutput: ConfiguredOutput = {
     id: `OUT-${Date.now().toString(36).toUpperCase()}`,
     code: cleanCode,
     name: cleanName,
@@ -4509,7 +4971,7 @@ export function buildQuickOutputDefaults(params: {
     status: 'Borrador',
     derivationType: 'Original',
     updatedAt: nowDate,
-    fingerprint: `SHA256:${cleanCode}-V${cleanVersion.replace(/\./g, '')}`,
+    fingerprint: '',
     composition: {
       fileNamePattern: basePattern,
       extension: ext,
@@ -4557,19 +5019,24 @@ export function buildQuickOutputDefaults(params: {
     signatureServiceRef: 'KMS-INST-01',
     encryptionPolicy: 'Sin cifrado adicional (TLS canal)',
     sourceDocIds: ['DOC-SFC-01'],
-    versionHistory: [
-      {
-        version: cleanVersion,
-        status: 'Borrador',
-        createdAt: nowDateTime,
-        createdBy: responsibleUser,
-        justification: 'Creación inicial desde Salidas configuradas.',
-        changesSummary: ['Creación inicial de estructura'],
-        fingerprint: `SHA256:${cleanCode}-V${cleanVersion.replace(/\./g, '')}`,
-        derivationKind: 'Creación inicial',
-      },
-    ],
+    versionHistory: [],
   };
+
+  const canonicalFingerprint = computeCanonicalOutputFingerprint(draftOutput);
+  draftOutput.fingerprint = canonicalFingerprint;
+  draftOutput.versionHistory = [
+    {
+      version: cleanVersion,
+      status: 'Borrador',
+      createdAt: nowDateTime,
+      createdBy: responsibleUser,
+      justification: 'Creación inicial desde Salidas configuradas.',
+      changesSummary: ['Creación inicial de estructura'],
+      fingerprint: canonicalFingerprint,
+      derivationKind: 'Creación inicial',
+    },
+  ];
+  return draftOutput;
 }
 
 export const NO_REGULATOR_LABEL = 'Sin entidad reguladora (Salida personalizada)';
@@ -4817,6 +5284,1675 @@ export function buildWizardAssociationRecords(params: {
 
   return { records, skipped };
 }
+
+// ============================================================================
+// INCREMENTO 3 — REUTILIZACIÓN INTELIGENTE, HERENCIA CONTROLADA Y PROTECCIÓN NORMATIVA
+// ============================================================================
+
+/**
+ * Determines whether a ConfiguredOutput is regulatory (subject to normative governance)
+ * vs. a custom non-regulatory output (where artificial normative locks must NOT be applied).
+ */
+export function isRegulatoryConfiguredOutput(
+  output: Pick<ConfiguredOutput, 'regulator' | 'purpose' | 'jurisdiction'>
+): boolean {
+  const reg = (output.regulator || '').trim();
+  const purpose = (output.purpose || '').trim();
+  if (!reg) return false;
+  if (reg === NO_REGULATOR_LABEL) return false;
+  if (/sin organismo|no regulatorio|salida personalizada|uso interno/i.test(reg)) return false;
+  if (/salida personalizada no regulatoria/i.test(purpose)) return false;
+  return true;
+}
+
+const SEMANTIC_CONCEPT_GROUPS: Array<{ concept: string; tokens: string[] }> = [
+  { concept: 'fecha_corte', tokens: ['fecha', 'corte', 'periodo', 'date', 'reporte', 'proceso', 'emision'] },
+  { concept: 'identificador', tokens: ['identificador', 'id', 'codigo', 'numero', 'nro', 'cuenta', 'operacion', 'obligacion', 'credito', 'contrato', 'rut', 'nit', 'ruc'] },
+  { concept: 'titular_nombre', tokens: ['nombre', 'razon', 'social', 'titular', 'cliente', 'deudor', 'entidad', 'tercero', 'denominacion'] },
+  { concept: 'monto_saldo', tokens: ['importe', 'saldo', 'monto', 'valor', 'capital', 'cartera', 'cuota', 'total', 'balance', 'deuda', 'provision'] },
+  { concept: 'moneda', tokens: ['moneda', 'divisa', 'currency', 'iso', 'cod_moneda'] },
+  { concept: 'tasa', tokens: ['tasa', 'interes', 'porcentaje', 'rate', 'spread'] },
+  { concept: 'calificacion_riesgo', tokens: ['calificacion', 'riesgo', 'mora', 'dias_mora', 'estado', 'categoria', 'rating'] },
+  { concept: 'tipo_documento', tokens: ['tipo_doc', 'tipo_identificacion', 'tipodoc', 'doc_tipo'] },
+];
+
+function tokenizeNormalized(text: string): string[] {
+  return (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+function getSemanticConceptsForTokens(tokens: string[]): Set<string> {
+  const concepts = new Set<string>();
+  for (const group of SEMANTIC_CONCEPT_GROUPS) {
+    if (tokens.some((tok) => group.tokens.some((g) => tok === g || tok.includes(g) || g.includes(tok)))) {
+      concepts.add(group.concept);
+    }
+  }
+  return concepts;
+}
+
+function computeTokenJaccard(aText: string, bText: string): number {
+  const aTokens = new Set(tokenizeNormalized(aText));
+  const bTokens = new Set(tokenizeNormalized(bText));
+  if (aTokens.size === 0 || bTokens.size === 0) return 0;
+  let inter = 0;
+  for (const t of aTokens) {
+    if (bTokens.has(t)) inter++;
+  }
+  const union = new Set([...aTokens, ...bTokens]).size;
+  return union > 0 ? inter / union : 0;
+}
+
+function areFieldTypesCompatibleForReuse(
+  queryType: StructureField['dataType'],
+  candType: StructureField['dataType']
+): boolean {
+  if (queryType === candType) return true;
+  if ((queryType === 'Entero' && candType === 'Decimal') || (queryType === 'Decimal' && candType === 'Entero')) {
+    return true;
+  }
+  if ((queryType === 'Texto' && candType === 'Catálogo') || (queryType === 'Catálogo' && candType === 'Texto')) {
+    return true;
+  }
+  return false;
+}
+
+export interface SimilarOutputQuery {
+  excludeOutputId?: string;
+  code?: string;
+  name?: string;
+  purpose?: string;
+  jurisdiction?: string;
+  regulator?: string;
+  outputTypeId?: string;
+  family?: TechnicalFamily;
+  preferredFamilies?: TechnicalFamily[];
+  composition?: Partial<ConfiguredOutput['composition']>;
+  fields?: StructureField[];
+  validationRules?: ConfiguredOutput['validationRules'];
+  defaultDeliveryChannelId?: string;
+  signatureServiceRef?: string;
+  encryptionPolicy?: ConfiguredOutput['encryptionPolicy'];
+  dataContractId?: string;
+}
+
+/**
+ * Deterministic multi-dimensional structural similarity, technical compatibility,
+ * and normative equivalence analyzer for smart output reuse (Incremento 3).
+ * Reuses: proposeFieldMappings, analyzeVersionImpact, analyzeSourceStructureUpdateImpact,
+ * and validateAssociationContext.
+ */
+export function findSimilarReusableOutputs(params: {
+  query: SimilarOutputQuery;
+  configuredOutputs: ConfiguredOutput[];
+  outputTypes: OutputType[];
+  targetFormat?: RegulatoryFormat;
+  transmissionTypes?: TransmissionType[];
+  associations?: FormatOutputAssociation[];
+  formats?: RegulatoryFormat[];
+  dataContracts?: DataContract[];
+  minScore?: number;
+  semanticNoteFromTotalia?: string;
+}): StructuralSimilarityReport {
+  const {
+    query,
+    configuredOutputs,
+    outputTypes,
+    targetFormat,
+    transmissionTypes = [],
+    associations = [],
+    formats = [],
+    dataContracts = [],
+    minScore = 25,
+    semanticNoteFromTotalia,
+  } = params;
+
+  const queryTypeObj = query.outputTypeId
+    ? outputTypes.find((t) => t.id === query.outputTypeId)
+    : undefined;
+  const queryFamily: TechnicalFamily | undefined = query.family || queryTypeObj?.family;
+  const queryFields = query.fields || [];
+  const queryHasFields = queryFields.length > 0;
+  const queryIsRegulatory =
+    query.regulator !== undefined || query.purpose !== undefined
+      ? isRegulatoryConfiguredOutput({
+          regulator: query.regulator || targetFormat?.regulator || '',
+          purpose: query.purpose || '',
+          jurisdiction: query.jurisdiction || targetFormat?.jurisdiction || '',
+        })
+      : Boolean(targetFormat);
+
+  const queryContract = query.dataContractId
+    ? dataContracts.find((c) => c.id === query.dataContractId)
+    : undefined;
+
+  const defaultTx = targetFormat
+    ? transmissionTypes.find((t) => targetFormat.enabledTransmissionTypes.includes(t.id)) ||
+      transmissionTypes[0]
+    : transmissionTypes[0];
+
+  const candidates: StructuralSimilarityCandidate[] = [];
+
+  for (const cand of configuredOutputs) {
+    if (query.excludeOutputId && cand.id === query.excludeOutputId) continue;
+    const candTypeObj = outputTypes.find((t) => t.id === cand.outputTypeId);
+    if (!candTypeObj) continue;
+
+    const matches: string[] = [];
+    const differences: string[] = [];
+    const restrictions: string[] = [];
+    const matchedFields: StructuralFieldMatchPair[] = [];
+
+    // 1. Identity & purpose (0-100)
+    const queryIdentityText = [query.name, query.purpose, query.code, query.regulator]
+      .filter(Boolean)
+      .join(' ');
+    const candIdentityText = [cand.name, cand.purpose, cand.code, cand.regulator]
+      .filter(Boolean)
+      .join(' ');
+    const identityOverlap = computeTokenJaccard(queryIdentityText, candIdentityText);
+    const sameJurisdiction =
+      !query.jurisdiction ||
+      cand.jurisdiction === query.jurisdiction ||
+      cand.jurisdiction === 'Multirregulador';
+    const sameRegulator =
+      Boolean(query.regulator) &&
+      cand.regulator.trim().toLowerCase() === query.regulator!.trim().toLowerCase();
+
+    let identityScore = Math.round(identityOverlap * 55);
+    if (sameJurisdiction && query.jurisdiction) identityScore += 25;
+    if (sameRegulator) identityScore += 20;
+    identityScore = Math.min(100, identityScore);
+
+    if (sameRegulator) {
+      matches.push(`Mismo organismo receptor (${cand.regulator})`);
+    } else {
+      if (query.regulator) {
+        differences.push(
+          `Organismo receptor distinto: candidata "${cand.regulator}" vs. solicitado "${query.regulator}"`
+        );
+      }
+      if (sameJurisdiction && query.jurisdiction) {
+        matches.push(`Jurisdicción compatible (${cand.jurisdiction})`);
+      } else if (query.jurisdiction) {
+        differences.push(
+          `Jurisdicción distinta: candidata "${cand.jurisdiction}" vs. solicitada "${query.jurisdiction}"`
+        );
+      }
+    }
+
+    // 2. Technical family & serialization properties (0-100)
+    let familyScore = 0;
+    const familyExact = Boolean(queryFamily && candTypeObj.family === queryFamily);
+    const familyPreferred = Boolean(
+      !familyExact &&
+        query.preferredFamilies &&
+        query.preferredFamilies.includes(candTypeObj.family)
+    );
+    if (familyExact) {
+      familyScore += 60;
+      matches.push(`Familia técnica exacta (${candTypeObj.family})`);
+    } else if (familyPreferred) {
+      familyScore += 55;
+      matches.push(`Familia técnica aceptada por el formato (${candTypeObj.family})`);
+    } else if (!queryFamily && !query.preferredFamilies?.length) {
+      familyScore += 45;
+    } else {
+      differences.push(
+        `Familia técnica distinta: candidata ${candTypeObj.family} vs. ${queryFamily || query.preferredFamilies?.join('/')}`
+      );
+    }
+
+    if (query.composition) {
+      let serChecks = 0;
+      let serHits = 0;
+      if (query.composition.encoding) {
+        serChecks++;
+        if (cand.composition.encoding === query.composition.encoding) serHits++;
+        else differences.push(`Codificación distinta (${cand.composition.encoding} vs. ${query.composition.encoding})`);
+      }
+      if (query.composition.delimiter) {
+        serChecks++;
+        if (cand.composition.delimiter === query.composition.delimiter) serHits++;
+        else differences.push(`Delimitador distinto ("${cand.composition.delimiter}" vs. "${query.composition.delimiter}")`);
+      }
+      if (query.composition.decimalSeparator) {
+        serChecks++;
+        if (cand.composition.decimalSeparator === query.composition.decimalSeparator) serHits++;
+        else differences.push(`Separador decimal distinto ("${cand.composition.decimalSeparator}" vs. "${query.composition.decimalSeparator}")`);
+      }
+      if (query.composition.includeHeader !== undefined) {
+        serChecks++;
+        if (cand.composition.includeHeader === query.composition.includeHeader) serHits++;
+        else differences.push(`Encabezado distinto (${cand.composition.includeHeader ? 'Con' : 'Sin'} encabezado)`);
+      }
+      if (serChecks > 0) {
+        familyScore += Math.round((serHits / serChecks) * 40);
+        if (serHits === serChecks) {
+          matches.push(
+            `Serialización coincidente (${cand.composition.encoding}, delim. "${cand.composition.delimiter}", dec. "${cand.composition.decimalSeparator}")`
+          );
+        }
+      } else {
+        familyScore += 25;
+      }
+    } else {
+      familyScore += 25;
+    }
+    familyScore = Math.min(100, familyScore);
+
+    // 3, 4 & 5. Fields, semantic equivalence, types/lengths/precision & order/positions/required
+    let fieldsSemanticsScore = 0;
+    let typesLengthsScore = 0;
+    let orderPositionsScore = 0;
+
+    if (queryHasFields && cand.fields.length > 0) {
+      // Reuse existing proposeFieldMappings by adapting candidate fields as a temporary contract
+      const pseudoContractFields: DataContractField[] = cand.fields.map((cf) => ({
+        name: cf.technicalName,
+        label: cf.label,
+        dataType:
+          cf.dataType === 'Registro / Grupo' ? 'Texto' : cf.dataType,
+        length: cf.length,
+        precision: cf.precision,
+        scale: cf.scale,
+        nullable: cf.nullable,
+        formatMask: cf.formatMask,
+        lineage: `Candidata ${cand.code}`,
+        sampleValues: [],
+      }));
+
+      const mappingProposal = proposeFieldMappings(
+        queryFields.map((qf) => ({
+          ...qf,
+          mapping: { ...qf.mapping, sourceField: '', mappingStatus: 'Sin asignar' as const },
+        })),
+        pseudoContractFields,
+        cand.id,
+        true
+      );
+
+      const usedCandidateIds = new Set<string>();
+      let typeHits = 0;
+      let lengthHits = 0;
+      let orderReqHits = 0;
+
+      queryFields.forEach((qf, qIdx) => {
+        const proposedName = mappingProposal.updatedFields[qIdx]?.mapping.sourceField;
+        let matchedCand = proposedName
+          ? cand.fields.find((cf) => cf.technicalName === proposedName && !usedCandidateIds.has(cf.id))
+          : undefined;
+        let matchType: 'Exacto' | 'Semántico' | 'Parcial' = 'Exacto';
+
+        if (matchedCand) {
+          matchType =
+            matchedCand.technicalName.toLowerCase() === qf.technicalName.toLowerCase()
+              ? 'Exacto'
+              : 'Semántico';
+        } else {
+          // Secondary semantic concept group + token overlap match (handles renamed equivalent fields like fecha_corte <-> fecha, saldo <-> importe)
+          const qTokens = tokenizeNormalized(`${qf.technicalName} ${qf.label}`);
+          const qConcepts = getSemanticConceptsForTokens(qTokens);
+          let bestCand: StructureField | undefined;
+          let bestRank = 0;
+
+          for (const cf of cand.fields) {
+            if (usedCandidateIds.has(cf.id)) continue;
+            const cTokens = tokenizeNormalized(`${cf.technicalName} ${cf.label}`);
+            const cConcepts = getSemanticConceptsForTokens(cTokens);
+            const sharedConcepts = [...qConcepts].filter((c) => cConcepts.has(c));
+            const tokSim = computeTokenJaccard(
+              `${qf.technicalName} ${qf.label}`,
+              `${cf.technicalName} ${cf.label}`
+            );
+            const typeCompat = areFieldTypesCompatibleForReuse(qf.dataType, cf.dataType);
+
+            let rank = tokSim * 0.6;
+            if (sharedConcepts.length > 0) rank += 0.55;
+            if (typeCompat) rank += 0.25;
+            if (qf.recordSection === cf.recordSection) rank += 0.1;
+
+            if (rank >= 0.65 && rank > bestRank) {
+              bestRank = rank;
+              bestCand = cf;
+            }
+          }
+
+          if (bestCand) {
+            matchedCand = bestCand;
+            matchType = bestRank >= 0.8 ? 'Semántico' : 'Parcial';
+          }
+        }
+
+        if (matchedCand) {
+          usedCandidateIds.add(matchedCand.id);
+          const typeCompat = areFieldTypesCompatibleForReuse(qf.dataType, matchedCand.dataType);
+          const lengthCompat =
+            matchedCand.length >= qf.length || Math.abs(matchedCand.length - qf.length) <= 2;
+          const precisionCompat =
+            qf.dataType !== 'Decimal' ||
+            ((qf.precision || 0) === (matchedCand.precision || 0) &&
+              (qf.scale || 0) === (matchedCand.scale || 0));
+
+          if (typeCompat) typeHits += precisionCompat ? 1 : 0.7;
+          if (lengthCompat) lengthHits += matchedCand.length === qf.length ? 1 : 0.7;
+
+          const sameOrder = qf.order === matchedCand.order;
+          const sameRequired = qf.required === matchedCand.required;
+          const sameStartPos =
+            candTypeObj.family !== 'TXT' || qf.startPosition === matchedCand.startPosition;
+          orderReqHits +=
+            (sameOrder ? 0.35 : 0.1) + (sameRequired ? 0.4 : 0) + (sameStartPos ? 0.25 : 0);
+
+          const detailParts: string[] = [];
+          if (qf.dataType !== matchedCand.dataType) {
+            detailParts.push(`tipo ${qf.dataType} vs ${matchedCand.dataType}`);
+          }
+          if (qf.length !== matchedCand.length) {
+            detailParts.push(`long. ${qf.length} vs ${matchedCand.length}`);
+          }
+          if (qf.required !== matchedCand.required) {
+            detailParts.push(
+              `obligatoriedad ${qf.required ? 'Requerido' : 'Opcional'} vs ${matchedCand.required ? 'Requerido' : 'Opcional'}`
+            );
+          }
+
+          matchedFields.push({
+            queryFieldName: qf.technicalName,
+            candidateFieldName: matchedCand.technicalName,
+            matchType,
+            typeCompatible: typeCompat,
+            lengthCompatible: lengthCompat,
+            detail:
+              detailParts.length === 0
+                ? `${matchType} · ${matchedCand.dataType}(${matchedCand.length})`
+                : `${matchType} · Ajustes: ${detailParts.join(', ')}`,
+          });
+
+          if (!typeCompat) {
+            differences.push(
+              `Campo "${qf.technicalName}" ↔ "${matchedCand.technicalName}": tipo incompatible (${qf.dataType} vs. ${matchedCand.dataType})`
+            );
+          } else if (qf.length !== matchedCand.length) {
+            differences.push(
+              `Campo "${qf.technicalName}" ↔ "${matchedCand.technicalName}": longitud ${qf.length} vs. ${matchedCand.length}`
+            );
+          }
+        }
+      });
+
+      const coverageQuery = matchedFields.length / queryFields.length;
+      const coverageCand = matchedFields.length / cand.fields.length;
+      const f1 =
+        coverageQuery + coverageCand > 0
+          ? (2 * coverageQuery * coverageCand) / (coverageQuery + coverageCand)
+          : 0;
+
+      fieldsSemanticsScore = Math.round(f1 * 100);
+      typesLengthsScore =
+        matchedFields.length > 0
+          ? Math.round(((typeHits + lengthHits) / (matchedFields.length * 2)) * 100)
+          : 0;
+      orderPositionsScore =
+        matchedFields.length > 0
+          ? Math.round((orderReqHits / matchedFields.length) * 100)
+          : 0;
+
+      if (matchedFields.length > 0) {
+        const previewPairs = matchedFields
+          .slice(0, 3)
+          .map((p) =>
+            p.queryFieldName === p.candidateFieldName
+              ? p.queryFieldName
+              : `${p.queryFieldName}↔${p.candidateFieldName}`
+          )
+          .join(', ');
+        matches.push(
+          `${matchedFields.length}/${queryFields.length} campos equivalentes (${previewPairs}${matchedFields.length > 3 ? '…' : ''})`
+        );
+      }
+
+      const missingInCand = queryFields.length - matchedFields.length;
+      if (missingInCand > 0) {
+        differences.push(`${missingInCand} campo(s) solicitado(s) no presentes en ${cand.code}`);
+      }
+      const extraInCand = cand.fields.length - matchedFields.length;
+      if (extraInCand > 0) {
+        differences.push(`${extraInCand} campo(s) adicional(es) en ${cand.code}`);
+      }
+    } else {
+      // No query fields yet (e.g., format-level search): score based on schema richness & stability
+      fieldsSemanticsScore = cand.fields.length > 0 ? 55 : 15;
+      typesLengthsScore = cand.fields.length > 0 ? 60 : 20;
+      orderPositionsScore = cand.fields.length > 0 ? 60 : 20;
+      if (cand.fields.length > 0) {
+        matches.push(`Estructura definida con ${cand.fields.length} campo(s)`);
+      }
+    }
+
+    // 6. Sections & package composition (0-100)
+    const querySections = new Set(queryFields.map((f) => f.recordSection));
+    const candSections = new Set(cand.fields.map((f) => f.recordSection));
+    let sectionScore = 60;
+    if (querySections.size > 0 && candSections.size > 0) {
+      let inter = 0;
+      querySections.forEach((s) => {
+        if (candSections.has(s)) inter++;
+      });
+      const union = new Set([...querySections, ...candSections]).size;
+      sectionScore = Math.round((inter / union) * 70);
+    }
+    if (query.composition?.packaging) {
+      if (cand.composition.packaging === query.composition.packaging) {
+        sectionScore += 30;
+        matches.push(`Empaquetado compatible (${cand.composition.packaging})`);
+      } else {
+        differences.push(
+          `Empaquetado distinto: candidata ${cand.composition.packaging} vs. ${query.composition.packaging}`
+        );
+      }
+    } else {
+      sectionScore += 25;
+    }
+    sectionScore = Math.min(100, sectionScore);
+
+    // 7. Structural restrictions & applicable validations (0-100)
+    let validationsScore = 50;
+    const protectedFieldsCount = cand.fields.filter(
+      (f) => f.protectionClass === 'Normativa protegida'
+    ).length;
+    const protectedRulesCount = cand.validationRules.filter((r) => r.isNormativeProtected).length;
+
+    if (query.validationRules && query.validationRules.length > 0) {
+      const qLayers = new Set(query.validationRules.map((r) => r.layer));
+      const cLayers = new Set(cand.validationRules.map((r) => r.layer));
+      let shared = 0;
+      qLayers.forEach((l) => {
+        if (cLayers.has(l)) shared++;
+      });
+      validationsScore = Math.round((shared / Math.max(1, qLayers.size)) * 100);
+      if (shared > 0) {
+        matches.push(`Cobertura de validaciones en ${shared}/${qLayers.size} capa(s)`);
+      }
+    } else if (cand.validationRules.length > 0) {
+      validationsScore = 70;
+      matches.push(`${cand.validationRules.length} validación(es) configurada(s)`);
+    }
+
+    if (protectedFieldsCount > 0 && isRegulatoryConfiguredOutput(cand)) {
+      restrictions.push(
+        `${protectedFieldsCount} campo(s) y ${protectedRulesCount} regla(s) con protección normativa (bloqueados en variantes sin revisión normativa)`
+      );
+    }
+
+    // 8. Delivery conditions (0-100)
+    let deliveryScore = 60;
+    let deliveryChecks = 0;
+    let deliveryHits = 0;
+    if (query.defaultDeliveryChannelId) {
+      deliveryChecks++;
+      if (cand.defaultDeliveryChannelId === query.defaultDeliveryChannelId) deliveryHits++;
+      else differences.push('Canal de entrega predeterminado diferente');
+    }
+    if (query.encryptionPolicy) {
+      deliveryChecks++;
+      if (cand.encryptionPolicy === query.encryptionPolicy) deliveryHits++;
+      else
+        differences.push(
+          `Política de cifrado distinta (${cand.encryptionPolicy} vs. ${query.encryptionPolicy})`
+        );
+    }
+    if (query.signatureServiceRef) {
+      deliveryChecks++;
+      if (
+        cand.signatureServiceRef.trim().toLowerCase() ===
+        query.signatureServiceRef.trim().toLowerCase()
+      ) {
+        deliveryHits++;
+      } else {
+        differences.push(`Firma digital distinta (${cand.signatureServiceRef || 'Ninguna'})`);
+      }
+    }
+    if (deliveryChecks > 0) {
+      deliveryScore = Math.round((deliveryHits / deliveryChecks) * 100);
+      if (deliveryHits === deliveryChecks) {
+        matches.push('Condiciones de entrega compatibles');
+      }
+    }
+
+    // Reuse analyzeVersionImpact for consumer impact awareness
+    const impact = analyzeVersionImpact({
+      output: cand,
+      associations,
+      formats,
+      allOutputs: configuredOutputs,
+    });
+    const consumerImpactCount = impact.affectedAssociations.length;
+    if (consumerImpactCount > 0) {
+      restrictions.push(
+        `Compartida por ${consumerImpactCount} asociación(es) vigente(s); no modificar in-place (use asociación por referencia, variante o nueva revisión)`
+      );
+    }
+    if (cand.status === 'Publicada' || cand.status === 'Aprobada') {
+      restrictions.push(`Versión ${cand.version} en estado "${cand.status}" (inmutable)`);
+    }
+    if (candTypeObj.supportStatus === 'Candidata por certificar') {
+      restrictions.push(
+        `Familia ${candTypeObj.family} en estado "${candTypeObj.supportStatus}" (no apta para publicación productiva)`
+      );
+    }
+
+    // Reuse validateAssociationContext when targetFormat is provided
+    let associationValidationSummary: string | undefined;
+    let assocValid = true;
+    let assocCanActivate = true;
+    if (targetFormat) {
+      const assocVal = validateAssociationContext({
+        format: targetFormat,
+        transmissionType: defaultTx,
+        configuredOutput: cand,
+        outputType: candTypeObj,
+        country: targetFormat.country || targetFormat.jurisdiction,
+        existingAssociations: associations,
+        proposedStatus: 'Borrador',
+        proposedModality: 'Inicial',
+        proposedEnvironment: 'QA',
+      });
+      assocValid = assocVal.isValid;
+      assocCanActivate = assocVal.canActivate;
+      associationValidationSummary = assocVal.summary;
+      if (!assocVal.isValid) {
+        restrictions.push(`Bloqueo de asociación: ${assocVal.blockers[0]}`);
+      } else if (assocVal.warnings.length > 0) {
+        restrictions.push(`Observación de asociación: ${assocVal.warnings[0]}`);
+      }
+    }
+
+    // Reuse analyzeSourceStructureUpdateImpact when a source DataContract is provided
+    let sourceCompatibilitySummary: string | undefined;
+    if (queryContract && cand.fields.length > 0) {
+      const srcImpact = analyzeSourceStructureUpdateImpact({
+        fields: cand.fields,
+        updatedContract: queryContract,
+        previousContractId: cand.dataContractId,
+      });
+      if (srcImpact.impactedCount === 0) {
+        sourceCompatibilitySummary = `Fuente "${queryContract.name}" compatible (${srcImpact.preservedCount} mapeo(s) preservables)`;
+        matches.push(sourceCompatibilitySummary);
+      } else {
+        sourceCompatibilitySummary = `Fuente "${queryContract.name}" requiere ajustar ${srcImpact.impactedCount} mapeo(s)`;
+        differences.push(sourceCompatibilitySummary);
+      }
+    }
+
+    // Weighted deterministic similarity score (0-100)
+    const similarityScore = queryHasFields
+      ? Math.round(
+          identityScore * 0.12 +
+            familyScore * 0.18 +
+            fieldsSemanticsScore * 0.28 +
+            typesLengthsScore * 0.16 +
+            orderPositionsScore * 0.08 +
+            sectionScore * 0.08 +
+            validationsScore * 0.05 +
+            deliveryScore * 0.05
+        )
+      : Math.round(
+          identityScore * 0.28 +
+            familyScore * 0.34 +
+            fieldsSemanticsScore * 0.12 +
+            sectionScore * 0.1 +
+            validationsScore * 0.08 +
+            deliveryScore * 0.08
+        );
+
+    if (similarityScore < minScore) continue;
+
+    const similarityLevel: SimilarityLevel =
+      similarityScore >= 75 ? 'Alta' : similarityScore >= 50 ? 'Media' : 'Baja';
+
+    // Separate Technical Compatibility from Similarity
+    const hasIncompatibleFieldType = matchedFields.some((mf) => !mf.typeCompatible);
+    let technicalCompatibility: TechnicalCompatibilityStatus = 'Compatible';
+    if (
+      !assocValid ||
+      (queryFamily && candTypeObj.family !== queryFamily && !familyPreferred) ||
+      hasIncompatibleFieldType ||
+      (queryHasFields && fieldsSemanticsScore < 35)
+    ) {
+      technicalCompatibility = 'Incompatible';
+    } else if (
+      differences.length > 0 ||
+      candTypeObj.supportStatus === 'Candidata por certificar' ||
+      (queryHasFields && (fieldsSemanticsScore < 85 || typesLengthsScore < 85))
+    ) {
+      technicalCompatibility = 'Compatible con ajustes';
+    }
+
+    // Separate Normative Equivalence from Similarity & Technical Compatibility
+    let normativeEquivalence: NormativeEquivalenceStatus;
+    if (!queryIsRegulatory && !isRegulatoryConfiguredOutput(cand)) {
+      normativeEquivalence = 'No aplica (salida personalizada)';
+    } else if (
+      sameRegulator &&
+      sameJurisdiction &&
+      ((targetFormat && associations.some((a) => a.formatId === targetFormat.id && a.configuredOutputId === cand.id)) ||
+        (query.code && cand.code.toLowerCase() === query.code.toLowerCase()))
+    ) {
+      normativeEquivalence = 'Equivalente (mismo organismo y formato)';
+    } else if (sameJurisdiction && (sameRegulator || isRegulatoryConfiguredOutput(cand))) {
+      normativeEquivalence = 'Parcial (misma jurisdicción / distinto formato)';
+    } else {
+      normativeEquivalence = 'No equivalente (requiere validación normativa)';
+    }
+
+    // Recommend the safest operation (NEVER auto-executed — user always decides)
+    let recommendedOperation: ReuseOperationKind = 'duplicate_independent';
+    if (
+      technicalCompatibility === 'Compatible' &&
+      normativeEquivalence === 'Equivalente (mismo organismo y formato)' &&
+      (cand.status === 'Publicada' || cand.status === 'Aprobada')
+    ) {
+      recommendedOperation = targetFormat ? 'associate_by_reference' : 'use_existing';
+    } else if (
+      technicalCompatibility === 'Compatible' &&
+      assocValid &&
+      targetFormat &&
+      (cand.status === 'Publicada' || cand.status === 'Aprobada')
+    ) {
+      recommendedOperation = 'associate_by_reference';
+    } else if (
+      technicalCompatibility !== 'Incompatible' &&
+      similarityScore >= 55
+    ) {
+      recommendedOperation = 'derive_variant';
+    } else if (
+      normativeEquivalence === 'Equivalente (mismo organismo y formato)'
+    ) {
+      recommendedOperation = 'create_revision';
+    }
+
+    const operationAlternatives: ReuseAlternativeSummary[] = [
+      {
+        operation: 'use_existing',
+        label: 'Usar configuración existente',
+        recommended: recommendedOperation === 'use_existing',
+        consequence:
+          'Abre y reutiliza exactamente esta definición sin crear copias ni alterar versiones publicadas.',
+      },
+      {
+        operation: 'associate_by_reference',
+        label: 'Asociar por referencia',
+        recommended: recommendedOperation === 'associate_by_reference',
+        disabledReason: !assocValid
+          ? associationValidationSummary || 'Incompatibilidad en contexto de asociación.'
+          : undefined,
+        consequence:
+          'Comparte la estructura por identidad y versión exacta con contexto, canal y perfil DAQUE propios, sin duplicar columnas.',
+      },
+      {
+        operation: 'derive_variant',
+        label: 'Crear variante controlada',
+        recommended: recommendedOperation === 'derive_variant',
+        disabledReason:
+          technicalCompatibility === 'Incompatible' && queryFamily && candTypeObj.family !== queryFamily
+            ? `Familia ${candTypeObj.family} distinta a ${queryFamily}; use duplicación independiente o nueva definición.`
+            : undefined,
+        consequence:
+          'Conserva referencia a base exacta (ID + versión) y registro de diferencias; protege propiedades normativas y no afecta a la base ni sus consumidores.',
+      },
+      {
+        operation: 'create_revision',
+        label: 'Crear revisión normativa',
+        recommended: recommendedOperation === 'create_revision',
+        consequence:
+          'Genera la siguiente versión menor en Borrador dentro de la misma línea de versiones; los consumidores activos conservan su versión vigente hasta adopción explícita.',
+      },
+      {
+        operation: 'duplicate_independent',
+        label: 'Duplicar independientemente',
+        recommended: recommendedOperation === 'duplicate_independent',
+        consequence:
+          'Crea una salida separada v1.0 en Borrador sin vínculo de herencia con la base; útil cuando la nueva obligación diverge estructuralmente.',
+      },
+    ];
+
+    candidates.push({
+      output: cand,
+      outputTypeFamily: candTypeObj.family,
+      similarityScore,
+      similarityLevel,
+      technicalCompatibility,
+      normativeEquivalence,
+      dimensionScores: {
+        identityPurpose: identityScore,
+        familySerialization: familyScore,
+        fieldsSemantics: fieldsSemanticsScore,
+        typesLengthsPrecision: typesLengthsScore,
+        orderPositionsRequired: orderPositionsScore,
+        sectionsComposition: sectionScore,
+        validationsRestrictions: validationsScore,
+        deliveryConditions: deliveryScore,
+      },
+      matchedFields,
+      matches,
+      differences,
+      restrictions,
+      consumerImpactCount,
+      associationValidationSummary,
+      sourceCompatibilitySummary,
+      recommendedOperation,
+      operationAlternatives,
+      authorizationNotice:
+        similarityScore >= 75 && normativeEquivalence !== 'Equivalente (mismo organismo y formato)'
+          ? 'Coincidencia estructural alta NO implica equivalencia normativa ni autoriza reutilización automática. Confirme la operación adecuada según la norma.'
+          : !assocCanActivate && targetFormat
+            ? 'La asociación preparatoria en Borrador es posible, pero la activación productiva requiere validación de vigencia/clasificación.'
+            : 'La decisión final corresponde al usuario autorizado; ninguna configuración publicada o asociación activa se modifica automáticamente.',
+    });
+  }
+
+  candidates.sort((a, b) => {
+    const compatRank = (c: TechnicalCompatibilityStatus) =>
+      c === 'Compatible' ? 2 : c === 'Compatible con ajustes' ? 1 : 0;
+    if (b.similarityScore !== a.similarityScore) return b.similarityScore - a.similarityScore;
+    return compatRank(b.technicalCompatibility) - compatRank(a.technicalCompatibility);
+  });
+
+  const topRecommendation = candidates[0];
+  const summary =
+    candidates.length === 0
+      ? 'No se identificaron salidas existentes con similitud estructural relevante. Puede continuar creando una nueva definición en Borrador.'
+      : `Se identificaron ${candidates.length} salida(s) candidata(s) reutilizable(s). Mejor coincidencia: ${topRecommendation.output.code} v${topRecommendation.output.version} (${topRecommendation.similarityScore}% similitud · ${topRecommendation.technicalCompatibility} · ${topRecommendation.normativeEquivalence}).`;
+
+  return {
+    evaluatedCount: configuredOutputs.filter((o) => o.id !== query.excludeOutputId).length,
+    candidates,
+    topRecommendation,
+    summary: semanticNoteFromTotalia ? `${summary} ${semanticNoteFromTotalia}` : summary,
+    semanticAnalysisMode: semanticNoteFromTotalia
+      ? 'Determinista + complemento TOTALiA®'
+      : 'Determinista estructural',
+  };
+}
+
+/**
+ * Protected structural properties that CANNOT be directly mutated in a regulatory variant
+ * when StructureField.protectionClass === 'Normativa protegida'.
+ */
+export const NORMATIVE_PROTECTED_FIELD_PROPS: Array<keyof StructureField> = [
+  'technicalName',
+  'recordSection',
+  'dataType',
+  'length',
+  'lengthUnit',
+  'precision',
+  'scale',
+  'required',
+  'nullable',
+  'startPosition',
+  'formatMask',
+  'paddingChar',
+  'alignment',
+  'overflowRule',
+  'protectionClass',
+];
+
+const FIELD_PROP_LABELS: Partial<Record<keyof StructureField, string>> = {
+  technicalName: 'Nombre técnico',
+  label: 'Etiqueta',
+  description: 'Descripción',
+  recordSection: 'Sección',
+  order: 'Orden',
+  dataType: 'Tipo de dato',
+  length: 'Longitud',
+  lengthUnit: 'Unidad de longitud',
+  precision: 'Precisión',
+  scale: 'Escala',
+  required: 'Obligatoriedad',
+  nullable: 'Nulabilidad',
+  startPosition: 'Posición inicial',
+  formatMask: 'Máscara de formato',
+  defaultValue: 'Valor predeterminado',
+  paddingChar: 'Relleno',
+  alignment: 'Alineación',
+  overflowRule: 'Regla de desbordamiento',
+  protectionClass: 'Clase de protección',
+};
+
+/**
+ * Computes the explicit VariantInheritanceSpec (inherited components by reference vs.
+ * variant overrides & per-field origin/diff) between a base output and a variant.
+ */
+export function buildVariantInheritanceSpec(
+  base: ConfiguredOutput,
+  variant: ConfiguredOutput,
+  derivedAt?: string
+): VariantInheritanceSpec {
+  const baseFieldsById = new Map(base.fields.map((f) => [f.id, f]));
+  const baseFieldsByTech = new Map(
+    base.fields.map((f) => [f.technicalName.toLowerCase(), f])
+  );
+
+  const fieldOverrides: VariantFieldOverrideRef[] = variant.fields.map((vf) => {
+    const bf =
+      baseFieldsById.get(vf.id) || baseFieldsByTech.get(vf.technicalName.toLowerCase());
+    if (!bf) {
+      return {
+        fieldId: vf.id,
+        technicalName: vf.technicalName,
+        origin: 'Agregado en variante',
+        modifiedProperties: ['Campo agregado en variante'],
+      };
+    }
+
+    const modifiedProperties: string[] = [];
+    const comparableKeys: Array<keyof StructureField> = [
+      'technicalName',
+      'label',
+      'description',
+      'recordSection',
+      'order',
+      'dataType',
+      'length',
+      'lengthUnit',
+      'precision',
+      'scale',
+      'required',
+      'nullable',
+      'startPosition',
+      'formatMask',
+      'defaultValue',
+      'paddingChar',
+      'alignment',
+      'overflowRule',
+      'protectionClass',
+    ];
+    for (const key of comparableKeys) {
+      if (bf[key] !== vf[key]) {
+        modifiedProperties.push(FIELD_PROP_LABELS[key] || String(key));
+      }
+    }
+    if (
+      bf.mapping.sourceContractId !== vf.mapping.sourceContractId ||
+      bf.mapping.sourceField !== vf.mapping.sourceField ||
+      bf.mapping.transformationKind !== vf.mapping.transformationKind ||
+      bf.mapping.expression !== vf.mapping.expression ||
+      bf.mapping.emptyTreatment !== vf.mapping.emptyTreatment
+    ) {
+      modifiedProperties.push('Mapeo de origen');
+    }
+
+    return {
+      fieldId: vf.id,
+      technicalName: vf.technicalName,
+      origin: modifiedProperties.length === 0 ? 'Heredado' : 'Modificado en variante',
+      baseFieldId: bf.id,
+      modifiedProperties,
+    };
+  });
+
+  // Component-level inheritance evaluation
+  const identityDiffs: string[] = [];
+  if (variant.code !== base.code) identityDiffs.push('code');
+  if (variant.name !== base.name) identityDiffs.push('name');
+  if (variant.purpose !== base.purpose) identityDiffs.push('purpose');
+  if (variant.description !== base.description) identityDiffs.push('description');
+  if (variant.jurisdiction !== base.jurisdiction) identityDiffs.push('jurisdiction');
+  if (variant.regulator !== base.regulator) identityDiffs.push('regulator');
+
+  const serializationDiffs: string[] = [];
+  if (variant.outputTypeId !== base.outputTypeId) serializationDiffs.push('outputTypeId');
+  if (variant.composition.fileNamePattern !== base.composition.fileNamePattern)
+    serializationDiffs.push('fileNamePattern');
+  if (variant.composition.encoding !== base.composition.encoding)
+    serializationDiffs.push('encoding');
+  if (variant.composition.delimiter !== base.composition.delimiter)
+    serializationDiffs.push('delimiter');
+  if (variant.composition.decimalSeparator !== base.composition.decimalSeparator)
+    serializationDiffs.push('decimalSeparator');
+  if (variant.composition.includeHeader !== base.composition.includeHeader)
+    serializationDiffs.push('includeHeader');
+  if (variant.composition.includeControlTotals !== base.composition.includeControlTotals)
+    serializationDiffs.push('includeControlTotals');
+  if (variant.composition.includeFooter !== base.composition.includeFooter)
+    serializationDiffs.push('includeFooter');
+
+  const structureDiffKeys = fieldOverrides
+    .filter(
+      (fo) =>
+        fo.origin === 'Agregado en variante' ||
+        fo.modifiedProperties.some((p) => p !== 'Mapeo de origen')
+    )
+    .map((fo) => fo.technicalName);
+  const removedBaseFields = base.fields
+    .filter(
+      (bf) =>
+        !variant.fields.some(
+          (vf) => vf.id === bf.id || vf.technicalName.toLowerCase() === bf.technicalName.toLowerCase()
+        )
+    )
+    .map((bf) => `-${bf.technicalName}`);
+  const allStructureDiffs = [...structureDiffKeys, ...removedBaseFields];
+
+  const mappingDiffKeys: string[] = [];
+  if (variant.dataContractId !== base.dataContractId) mappingDiffKeys.push('dataContractId');
+  fieldOverrides
+    .filter((fo) => fo.modifiedProperties.includes('Mapeo de origen'))
+    .forEach((fo) => mappingDiffKeys.push(fo.technicalName));
+
+  const validationDiffKeys: string[] = [];
+  if (variant.validationRules.length !== base.validationRules.length) {
+    validationDiffKeys.push(`reglas(${base.validationRules.length}->${variant.validationRules.length})`);
+  } else {
+    variant.validationRules.forEach((vr, idx) => {
+      const br = base.validationRules[idx];
+      if (
+        !br ||
+        br.conditionExpression !== vr.conditionExpression ||
+        br.severity !== vr.severity ||
+        br.enabled !== vr.enabled
+      ) {
+        validationDiffKeys.push(vr.code || vr.name);
+      }
+    });
+  }
+
+  const deliveryDiffKeys: string[] = [];
+  if (variant.defaultDeliveryChannelId !== base.defaultDeliveryChannelId)
+    deliveryDiffKeys.push('defaultDeliveryChannelId');
+  if (variant.signatureServiceRef !== base.signatureServiceRef)
+    deliveryDiffKeys.push('signatureServiceRef');
+  if (variant.encryptionPolicy !== base.encryptionPolicy)
+    deliveryDiffKeys.push('encryptionPolicy');
+  if (variant.composition.packaging !== base.composition.packaging)
+    deliveryDiffKeys.push('packaging');
+  if (variant.composition.maxPackageBytes !== base.composition.maxPackageBytes)
+    deliveryDiffKeys.push('maxPackageBytes');
+  if ((variant.deliveryConditionsNote || '') !== (base.deliveryConditionsNote || ''))
+    deliveryDiffKeys.push('deliveryConditionsNote');
+
+  const inheritedComponents: VariantComponentInheritanceRef[] = [
+    {
+      component: 'Identidad y propósito',
+      mode: identityDiffs.length === 0 ? 'Heredado por referencia' : 'Personalizado en variante',
+      sourceOutputId: base.id,
+      sourceOutputVersion: base.version,
+      overriddenKeys: identityDiffs,
+    },
+    {
+      component: 'Serialización y archivo',
+      mode:
+        serializationDiffs.length === 0 ? 'Heredado por referencia' : 'Personalizado en variante',
+      sourceOutputId: base.id,
+      sourceOutputVersion: base.version,
+      overriddenKeys: serializationDiffs,
+    },
+    {
+      component: 'Estructura de campos',
+      mode:
+        allStructureDiffs.length === 0 ? 'Heredado por referencia' : 'Personalizado en variante',
+      sourceOutputId: base.id,
+      sourceOutputVersion: base.version,
+      overriddenKeys: allStructureDiffs,
+    },
+    {
+      component: 'Mapeo y origen de datos',
+      mode: mappingDiffKeys.length === 0 ? 'Heredado por referencia' : 'Personalizado en variante',
+      sourceOutputId: base.id,
+      sourceOutputVersion: base.version,
+      overriddenKeys: mappingDiffKeys,
+    },
+    {
+      component: 'Validaciones',
+      mode:
+        validationDiffKeys.length === 0 ? 'Heredado por referencia' : 'Personalizado en variante',
+      sourceOutputId: base.id,
+      sourceOutputVersion: base.version,
+      overriddenKeys: validationDiffKeys,
+    },
+    {
+      component: 'Entrega y empaquetado',
+      mode: deliveryDiffKeys.length === 0 ? 'Heredado por referencia' : 'Personalizado en variante',
+      sourceOutputId: base.id,
+      sourceOutputVersion: base.version,
+      overriddenKeys: deliveryDiffKeys,
+    },
+  ];
+
+  return {
+    baseOutputId: base.id,
+    baseOutputCode: base.code,
+    baseOutputVersion: base.version,
+    baseFingerprint: base.fingerprint,
+    derivedAt: derivedAt || variant.variantInheritance?.derivedAt || variant.updatedAt,
+    lastBaseSyncAt: variant.variantInheritance?.lastBaseSyncAt,
+    inheritedComponents,
+    fieldOverrides,
+    normativeProtectionEnforced: isRegulatoryConfiguredOutput(base) && isRegulatoryConfiguredOutput(variant),
+  };
+}
+
+/**
+ * Enforces normative protection rules on regulatory variants (both domain and UI).
+ * - Custom non-regulatory outputs are NEVER blocked by artificial regulatory locks.
+ * - Non-variant outputs (Original, Revisión, Copia independiente) follow standard lifecycle governance.
+ * - In regulatory variants, modifying or deleting fields with protectionClass === 'Normativa protegida'
+ *   or protected validation rules (isNormativeProtected === true) is rejected unless explicitly authorized
+ *   via a normative revision procedure.
+ */
+export function validateVariantNormativeProtection(params: {
+  candidateOutput: ConfiguredOutput;
+  baseOutput?: ConfiguredOutput;
+  previousVariant?: ConfiguredOutput;
+  authorizedNormativeProcedure?: boolean;
+}): NormativeProtectionCheckResult {
+  const {
+    candidateOutput,
+    baseOutput,
+    previousVariant,
+    authorizedNormativeProcedure = false,
+  } = params;
+
+  const isRegulatory =
+    isRegulatoryConfiguredOutput(candidateOutput) &&
+    (!baseOutput || isRegulatoryConfiguredOutput(baseOutput));
+  const isRegulatoryVariant =
+    candidateOutput.derivationType === 'Variante autorizada' && isRegulatory;
+
+  if (!isRegulatoryVariant || authorizedNormativeProcedure) {
+    return {
+      allowed: true,
+      enforced: isRegulatoryVariant,
+      isRegulatoryVariant,
+      violations: [],
+      summary: !isRegulatory
+        ? 'Salida personalizada no regulatoria: sin restricciones normativas artificiales.'
+        : 'Operación permitida dentro del procedimiento vigente.',
+    };
+  }
+
+  const reference = baseOutput || previousVariant;
+  if (!reference) {
+    return {
+      allowed: true,
+      enforced: true,
+      isRegulatoryVariant: true,
+      violations: [],
+      summary: 'Sin referencia base resuelta para validar propiedades protegidas.',
+    };
+  }
+
+  const violations: NormativeProtectionViolation[] = [];
+  const requiredProcedure = `Cree una nueva revisión normativa sobre la salida base "${reference.code}" (v${reference.version}) en Módulo E (Versiones y publicación) y luego adopte la nueva base en la variante.`;
+
+  // 1. Check protected StructureFields
+  const protectedBaseFields = reference.fields.filter(
+    (f) => f.protectionClass === 'Normativa protegida'
+  );
+  for (const bf of protectedBaseFields) {
+    const cf =
+      candidateOutput.fields.find((f) => f.id === bf.id) ||
+      candidateOutput.fields.find(
+        (f) => f.technicalName.toLowerCase() === bf.technicalName.toLowerCase()
+      );
+    if (!cf) {
+      violations.push({
+        targetKind: 'field',
+        targetId: bf.id,
+        targetName: bf.technicalName,
+        protectionClass: bf.protectionClass,
+        attemptedAction: 'Eliminar',
+        propertiesAffected: ['Eliminación de campo'],
+        message: `El campo "${bf.technicalName}" tiene clase "Normativa protegida" y no puede eliminarse directamente en una variante regulatoria.`,
+        requiredProcedure,
+      });
+      continue;
+    }
+
+    const mutatedProtectedProps: string[] = [];
+    for (const prop of NORMATIVE_PROTECTED_FIELD_PROPS) {
+      if (bf[prop] !== cf[prop]) {
+        mutatedProtectedProps.push(FIELD_PROP_LABELS[prop] || String(prop));
+      }
+    }
+
+    if (mutatedProtectedProps.length > 0) {
+      violations.push({
+        targetKind: 'field',
+        targetId: bf.id,
+        targetName: bf.technicalName,
+        protectionClass: bf.protectionClass,
+        attemptedAction: 'Modificar propiedad protegida',
+        propertiesAffected: mutatedProtectedProps,
+        message: `El campo "${bf.technicalName}" tiene clase "Normativa protegida". No está permitido alterar [${mutatedProtectedProps.join(', ')}] directamente desde una variante.`,
+        requiredProcedure,
+      });
+    }
+  }
+
+  // 2. Check protected OutputValidationRules
+  const protectedBaseRules = reference.validationRules.filter((r) => r.isNormativeProtected);
+  for (const br of protectedBaseRules) {
+    const cr =
+      candidateOutput.validationRules.find((r) => r.id === br.id) ||
+      candidateOutput.validationRules.find((r) => r.code === br.code);
+    if (!cr) {
+      violations.push({
+        targetKind: 'validation',
+        targetId: br.id,
+        targetName: br.name,
+        protectionClass: 'Regla normativa protegida',
+        attemptedAction: 'Eliminar',
+        propertiesAffected: ['Eliminación de regla'],
+        message: `La regla normativa protegida "${br.name}" (${br.code}) no puede eliminarse desde una variante regulatoria.`,
+        requiredProcedure,
+      });
+      continue;
+    }
+
+    if (br.enabled && !cr.enabled) {
+      violations.push({
+        targetKind: 'validation',
+        targetId: br.id,
+        targetName: br.name,
+        protectionClass: 'Regla normativa protegida',
+        attemptedAction: 'Deshabilitar regla',
+        propertiesAffected: ['Estado activo'],
+        message: `La regla normativa protegida "${br.name}" (${br.code}) no puede deshabilitarse en una variante regulatoria.`,
+        requiredProcedure,
+      });
+      continue;
+    }
+
+    const mutatedRuleProps: string[] = [];
+    if (br.conditionExpression !== cr.conditionExpression) mutatedRuleProps.push('Condición');
+    if (br.severity === 'Bloqueante' && cr.severity !== 'Bloqueante')
+      mutatedRuleProps.push('Severidad');
+    if (br.isNormativeProtected && !cr.isNormativeProtected)
+      mutatedRuleProps.push('Protección normativa');
+
+    if (mutatedRuleProps.length > 0) {
+      violations.push({
+        targetKind: 'validation',
+        targetId: br.id,
+        targetName: br.name,
+        protectionClass: 'Regla normativa protegida',
+        attemptedAction: 'Modificar propiedad protegida',
+        propertiesAffected: mutatedRuleProps,
+        message: `La regla normativa protegida "${br.name}" (${br.code}) no admite cambios en [${mutatedRuleProps.join(', ')}] desde una variante.`,
+        requiredProcedure,
+      });
+    }
+  }
+
+  return {
+    allowed: violations.length === 0,
+    enforced: true,
+    isRegulatoryVariant: true,
+    violations,
+    summary:
+      violations.length === 0
+        ? 'Todas las propiedades normativas protegidas se mantienen íntegras en la variante.'
+        : `Bloqueo normativo: ${violations.length} infracción(es) detectada(s). ${violations[0].message}`,
+  };
+}
+
+/**
+ * Validates integrity of a variant's base reference:
+ * - Detects missing base references
+ * - Detects dependency cycles (A -> B -> A or self-reference)
+ * - Detects version mismatches and incompatible output families
+ * - Checks normative protection compliance
+ * - Informs if a newer published base version exists (WITHOUT auto-adopting it)
+ */
+export function validateVariantIntegrity(
+  variant: ConfiguredOutput,
+  allOutputs: ConfiguredOutput[],
+  outputTypes?: OutputType[]
+): VariantIntegrityCheckResult {
+  const issues: VariantIntegrityIssue[] = [];
+  let hasCycle = false;
+  let hasMissingBase = false;
+
+  const baseId = variant.variantInheritance?.baseOutputId || variant.baseOutputId;
+  const expectedBaseVersion =
+    variant.variantInheritance?.baseOutputVersion || variant.baseOutputVersion;
+
+  // Cycle detection by walking the baseOutputId chain
+  const visited = new Set<string>([variant.id]);
+  let cursorId = baseId;
+  while (cursorId) {
+    if (visited.has(cursorId)) {
+      hasCycle = true;
+      issues.push({
+        severity: 'Bloqueante',
+        code: 'CYCLE_DETECTED',
+        message: `Se detectó un ciclo de dependencia en la cadena de herencia que incluye el ID "${cursorId}".`,
+      });
+      break;
+    }
+    visited.add(cursorId);
+    const parent = allOutputs.find((o) => o.id === cursorId);
+    if (!parent) break;
+    cursorId = parent.variantInheritance?.baseOutputId || parent.baseOutputId;
+  }
+
+  const resolvedBase = baseId ? allOutputs.find((o) => o.id === baseId) : undefined;
+  if (variant.derivationType === 'Variante autorizada' && !resolvedBase) {
+    hasMissingBase = true;
+    issues.push({
+      severity: 'Bloqueante',
+      code: 'MISSING_BASE',
+      message: `La salida base referenciada (${baseId || 'sin ID'}) no existe en el catálogo actual.`,
+    });
+  }
+
+  if (resolvedBase && expectedBaseVersion && resolvedBase.version !== expectedBaseVersion) {
+    issues.push({
+      severity: 'Advertencia',
+      code: 'VERSION_MISMATCH',
+      message: `La variante referencia la versión base v${expectedBaseVersion}, pero el registro encontrado tiene v${resolvedBase.version}.`,
+    });
+  }
+
+  if (resolvedBase && outputTypes && outputTypes.length > 0) {
+    const baseFamily = outputTypes.find((t) => t.id === resolvedBase.outputTypeId)?.family;
+    const varFamily = outputTypes.find((t) => t.id === variant.outputTypeId)?.family;
+    if (baseFamily && varFamily && baseFamily !== varFamily) {
+      issues.push({
+        severity: 'Bloqueante',
+        code: 'FAMILY_INCOMPATIBLE',
+        message: `Familia técnica incompatible: la variante usa ${varFamily} mientras la base ${resolvedBase.code} usa ${baseFamily}.`,
+      });
+    }
+  }
+
+  if (resolvedBase && variant.derivationType === 'Variante autorizada') {
+    const normCheck = validateVariantNormativeProtection({
+      candidateOutput: variant,
+      baseOutput: resolvedBase,
+    });
+    if (!normCheck.allowed) {
+      normCheck.violations.forEach((v) => {
+        issues.push({
+          severity: 'Bloqueante',
+          code: 'NORMATIVE_VIOLATION',
+          message: v.message,
+        });
+      });
+    }
+  }
+
+  // Detect newer published revision in base's logical family (informational only, never auto-applied)
+  let newerPublishedBase: ConfiguredOutput | undefined;
+  if (resolvedBase) {
+    const familyPublished = allOutputs
+      .filter(
+        (o) =>
+          o.id !== resolvedBase.id &&
+          o.id !== variant.id &&
+          o.status === 'Publicada' &&
+          areOutputsInSameLogicalFamily(o, resolvedBase)
+      )
+      .sort((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true }));
+    const newest = familyPublished[0];
+    if (
+      newest &&
+      newest.version.localeCompare(resolvedBase.version, undefined, { numeric: true }) > 0
+    ) {
+      newerPublishedBase = newest;
+      issues.push({
+        severity: 'Advertencia',
+        code: 'NEWER_BASE_AVAILABLE',
+        message: `Existe una versión base publicada más reciente (${newest.code} v${newest.version}). La variante conserva v${resolvedBase.version} hasta comparación y adopción explícita.`,
+      });
+    }
+  }
+
+  const computedSpec = resolvedBase
+    ? buildVariantInheritanceSpec(resolvedBase, variant)
+    : variant.variantInheritance;
+
+  const inheritedComponentCount =
+    computedSpec?.inheritedComponents.filter((c) => c.mode === 'Heredado por referencia').length ||
+    0;
+  const customizedComponentCount =
+    computedSpec?.inheritedComponents.filter((c) => c.mode === 'Personalizado en variante')
+      .length || 0;
+  const inheritedFieldCount =
+    computedSpec?.fieldOverrides.filter((f) => f.origin === 'Heredado').length || 0;
+  const modifiedFieldCount =
+    computedSpec?.fieldOverrides.filter((f) => f.origin === 'Modificado en variante').length || 0;
+  const addedFieldCount =
+    computedSpec?.fieldOverrides.filter((f) => f.origin === 'Agregado en variante').length || 0;
+
+  return {
+    isValid: !issues.some((i) => i.severity === 'Bloqueante'),
+    hasCycle,
+    hasMissingBase,
+    resolvedBase,
+    newerPublishedBase,
+    issues,
+    inheritedComponentCount,
+    customizedComponentCount,
+    inheritedFieldCount,
+    modifiedFieldCount,
+    addedFieldCount,
+  };
+}
+
+/**
+ * Compares a variant against a candidate newer base version before explicit adoption.
+ */
+export function compareVariantWithBaseVersion(params: {
+  variant: ConfiguredOutput;
+  currentBase: ConfiguredOutput;
+  candidateNewBase: ConfiguredOutput;
+  outputTypes?: OutputType[];
+}): VariantBaseCompatibilityReport {
+  const { variant, currentBase, candidateNewBase, outputTypes } = params;
+  const spec = buildVariantInheritanceSpec(currentBase, variant);
+  const overridesByTech = new Map(
+    spec.fieldOverrides.map((fo) => [fo.technicalName.toLowerCase(), fo])
+  );
+  const changes: VariantBaseChangeItem[] = [];
+  const preservedVariantOverrides: string[] = [];
+
+  // Record variant customizations that will be preserved if compatible
+  spec.fieldOverrides
+    .filter((fo) => fo.origin !== 'Heredado')
+    .forEach((fo) => {
+      preservedVariantOverrides.push(
+        `${fo.technicalName}: ${fo.origin} (${fo.modifiedProperties.join(', ')})`
+      );
+    });
+
+  // Check family compatibility
+  const curFamily = outputTypes?.find((t) => t.id === currentBase.outputTypeId)?.family;
+  const newFamily = outputTypes?.find((t) => t.id === candidateNewBase.outputTypeId)?.family;
+  const familyIncompatible = Boolean(curFamily && newFamily && curFamily !== newFamily);
+  if (familyIncompatible) {
+    changes.push({
+      id: 'SER-FAMILY',
+      category: 'Serialización',
+      target: 'Familia técnica',
+      basePreviousValue: curFamily!,
+      baseNewValue: newFamily!,
+      variantCurrentValue: curFamily!,
+      hasConflictWithVariantOverride: true,
+      detail: `La nueva base cambió de familia técnica (${curFamily} → ${newFamily}).`,
+    });
+  }
+
+  // Serialization diffs
+  if (currentBase.composition.delimiter !== candidateNewBase.composition.delimiter) {
+    const varCustom = variant.composition.delimiter !== currentBase.composition.delimiter;
+    changes.push({
+      id: 'SER-DELIM',
+      category: 'Serialización',
+      target: 'Delimitador',
+      basePreviousValue: currentBase.composition.delimiter,
+      baseNewValue: candidateNewBase.composition.delimiter,
+      variantCurrentValue: variant.composition.delimiter,
+      hasConflictWithVariantOverride: varCustom,
+      detail: varCustom
+        ? 'Conflicto: tanto la variante como la nueva base modificaron el delimitador.'
+        : 'Actualización heredable de delimitador desde la nueva base.',
+    });
+  }
+
+  // Field-level base changes
+  const oldBaseMap = new Map(currentBase.fields.map((f) => [f.technicalName.toLowerCase(), f]));
+  const newBaseMap = new Map(candidateNewBase.fields.map((f) => [f.technicalName.toLowerCase(), f]));
+
+  for (const [key, nbField] of newBaseMap.entries()) {
+    const obField = oldBaseMap.get(key);
+    const varOverride = overridesByTech.get(key);
+    const varField = variant.fields.find((f) => f.technicalName.toLowerCase() === key);
+
+    if (!obField) {
+      changes.push({
+        id: `FLD-ADD-${nbField.technicalName}`,
+        category: 'Campo',
+        target: nbField.technicalName,
+        basePreviousValue: 'No existía en base anterior',
+        baseNewValue: `${nbField.dataType}(${nbField.length})`,
+        variantCurrentValue: varField ? `${varField.dataType}(${varField.length})` : 'No presente',
+        hasConflictWithVariantOverride: Boolean(varField),
+        detail: varField
+          ? `Conflicto: la variante ya agregó un campo llamado "${nbField.technicalName}".`
+          : `Nuevo campo normativo en la base v${candidateNewBase.version}.`,
+      });
+    } else if (
+      obField.dataType !== nbField.dataType ||
+      obField.length !== nbField.length ||
+      obField.required !== nbField.required ||
+      obField.formatMask !== nbField.formatMask
+    ) {
+      const hasVarConflict = Boolean(
+        varOverride &&
+          varOverride.origin === 'Modificado en variante' &&
+          varOverride.modifiedProperties.some((p) => p !== 'Mapeo de origen')
+      );
+      changes.push({
+        id: `FLD-MOD-${nbField.technicalName}`,
+        category: 'Campo',
+        target: nbField.technicalName,
+        basePreviousValue: `${obField.dataType}(${obField.length}) · ${obField.required ? 'Req' : 'Opc'}`,
+        baseNewValue: `${nbField.dataType}(${nbField.length}) · ${nbField.required ? 'Req' : 'Opc'}`,
+        variantCurrentValue: varField
+          ? `${varField.dataType}(${varField.length}) · ${varField.required ? 'Req' : 'Opc'}`
+          : 'Eliminado',
+        hasConflictWithVariantOverride: hasVarConflict,
+        detail: hasVarConflict
+          ? 'Conflicto con personalización previa en la variante; al adoptar prevalecerá la definición normativa base.'
+          : 'Actualización estructural de la base compatible con la variante.',
+      });
+    }
+  }
+
+  for (const [key, obField] of oldBaseMap.entries()) {
+    if (!newBaseMap.has(key)) {
+      const varOverride = overridesByTech.get(key);
+      changes.push({
+        id: `FLD-REM-${obField.technicalName}`,
+        category: 'Campo',
+        target: obField.technicalName,
+        basePreviousValue: `${obField.dataType}(${obField.length})`,
+        baseNewValue: 'Retirado en nueva base',
+        variantCurrentValue: varOverride ? varOverride.origin : 'Heredado',
+        hasConflictWithVariantOverride: Boolean(varOverride && varOverride.origin !== 'Heredado'),
+        detail: `Campo retirado en base v${candidateNewBase.version}.`,
+      });
+    }
+  }
+
+  // Validation rule additions
+  const oldRuleCodes = new Set(currentBase.validationRules.map((r) => r.code));
+  candidateNewBase.validationRules.forEach((nr) => {
+    if (!oldRuleCodes.has(nr.code)) {
+      changes.push({
+        id: `VAL-ADD-${nr.code}`,
+        category: 'Validación',
+        target: nr.name,
+        basePreviousValue: 'No existía',
+        baseNewValue: `${nr.severity} (${nr.layer})`,
+        variantCurrentValue: 'Pendiente de heredar',
+        hasConflictWithVariantOverride: false,
+        detail: `Nueva validación incorporada en la base v${candidateNewBase.version}.`,
+      });
+    }
+  });
+
+  const conflictCount = changes.filter((c) => c.hasConflictWithVariantOverride).length;
+  const compatible = !familyIncompatible;
+
+  return {
+    currentBaseId: currentBase.id,
+    currentBaseVersion: currentBase.version,
+    candidateBaseId: candidateNewBase.id,
+    candidateBaseVersion: candidateNewBase.version,
+    compatible,
+    conflictCount,
+    changes,
+    preservedVariantOverrides,
+    summary: !compatible
+      ? `Incompatible: la nueva base v${candidateNewBase.version} cambió la familia técnica y no puede adoptarse automáticamente.`
+      : conflictCount > 0
+        ? `Compatible con ${conflictCount} conflicto(s) frente a personalizaciones de la variante. Revise los cambios antes de confirmar adopción.`
+        : `Compatible: ${changes.length} cambio(s) desde base v${candidateNewBase.version} listo(s) para adopción explícita preservando ${preservedVariantOverrides.length} personalización(es) de la variante.`,
+  };
+}
+
+/**
+ * Explicitly adopts a newer base version into a Borrador variant, preserving allowed
+ * variant customizations (labels, mappings, added custom fields, parametrizable overrides)
+ * while synchronizing inherited base structure and protected normative properties.
+ */
+export function applyNewBaseToVariant(params: {
+  variant: ConfiguredOutput;
+  currentBase: ConfiguredOutput;
+  newBase: ConfiguredOutput;
+  responsibleUser: string;
+  nowDate: string;
+  nowDateTime: string;
+}): ConfiguredOutput {
+  const { variant, currentBase, newBase, responsibleUser, nowDate, nowDateTime } = params;
+  const prevSpec = buildVariantInheritanceSpec(currentBase, variant);
+  const overrideMap = new Map(
+    prevSpec.fieldOverrides.map((fo) => [fo.technicalName.toLowerCase(), fo])
+  );
+  const varFieldsByTech = new Map(
+    variant.fields.map((f) => [f.technicalName.toLowerCase(), f])
+  );
+
+  // Merge new base fields while preserving variant mapping/label/parametrizable customizations
+  const mergedFields: StructureField[] = newBase.fields.map((nbField, idx) => {
+    const key = nbField.technicalName.toLowerCase();
+    const existingVarField = varFieldsByTech.get(key);
+    const prevOverride = overrideMap.get(key);
+
+    if (!existingVarField) {
+      return { ...JSON.parse(JSON.stringify(nbField)), order: idx + 1 };
+    }
+
+    // Preserve variant mapping & descriptive metadata; for Parametrizable fields also preserve allowed overrides
+    if (nbField.protectionClass !== 'Normativa protegida' && prevOverride?.origin === 'Modificado en variante') {
+      return {
+        ...JSON.parse(JSON.stringify(nbField)),
+        id: existingVarField.id,
+        order: idx + 1,
+        label: existingVarField.label,
+        description: existingVarField.description,
+        defaultValue: existingVarField.defaultValue,
+        length: existingVarField.length,
+        required: existingVarField.required,
+        mapping: JSON.parse(JSON.stringify(existingVarField.mapping)),
+      };
+    }
+
+    return {
+      ...JSON.parse(JSON.stringify(nbField)),
+      id: existingVarField.id,
+      order: idx + 1,
+      label: existingVarField.label,
+      description: existingVarField.description,
+      mapping: JSON.parse(JSON.stringify(existingVarField.mapping)),
+    };
+  });
+
+  // Re-append fields that were explicitly added in the variant
+  const mergedKeys = new Set(mergedFields.map((f) => f.technicalName.toLowerCase()));
+  prevSpec.fieldOverrides
+    .filter((fo) => fo.origin === 'Agregado en variante')
+    .forEach((fo) => {
+      const vf = varFieldsByTech.get(fo.technicalName.toLowerCase());
+      if (vf && !mergedKeys.has(vf.technicalName.toLowerCase())) {
+        mergedFields.push({
+          ...JSON.parse(JSON.stringify(vf)),
+          order: mergedFields.length + 1,
+        });
+      }
+    });
+
+  // Merge validation rules (preserve variant-only custom rules + update base rules)
+  const newBaseRuleCodes = new Set(newBase.validationRules.map((r) => r.code));
+  const oldBaseRuleCodes = new Set(currentBase.validationRules.map((r) => r.code));
+  const variantOnlyRules = variant.validationRules.filter(
+    (r) => !oldBaseRuleCodes.has(r.code) && !newBaseRuleCodes.has(r.code)
+  );
+  const mergedRules = [
+    ...JSON.parse(JSON.stringify(newBase.validationRules)),
+    ...JSON.parse(JSON.stringify(variantOnlyRules)),
+  ];
+
+  // Preserve composition overrides made in variant; adopt inherited base composition changes
+  const serializedComponent = prevSpec.inheritedComponents.find(
+    (c) => c.component === 'Serialización y archivo'
+  );
+  const mergedComposition = {
+    ...JSON.parse(JSON.stringify(newBase.composition)),
+    fileNamePattern: variant.composition.fileNamePattern,
+    ...(serializedComponent?.overriddenKeys.includes('delimiter')
+      ? { delimiter: variant.composition.delimiter }
+      : {}),
+    ...(serializedComponent?.overriddenKeys.includes('encoding')
+      ? { encoding: variant.composition.encoding }
+      : {}),
+    ...(serializedComponent?.overriddenKeys.includes('decimalSeparator')
+      ? { decimalSeparator: variant.composition.decimalSeparator }
+      : {}),
+  };
+
+  const mergedSourceDocs = Array.from(
+    new Set([...(variant.sourceDocIds || []), ...(newBase.sourceDocIds || [])])
+  );
+
+  const updatedVariant: ConfiguredOutput = {
+    ...variant,
+    baseOutputId: newBase.id,
+    baseOutputVersion: newBase.version,
+    composition: mergedComposition,
+    fields: mergedFields,
+    validationRules: mergedRules,
+    sourceDocIds: mergedSourceDocs,
+    updatedAt: nowDate,
+    fingerprint: '',
+    versionHistory: [...variant.versionHistory],
+  };
+
+  updatedVariant.variantInheritance = {
+    ...buildVariantInheritanceSpec(newBase, updatedVariant, variant.variantInheritance?.derivedAt),
+    lastBaseSyncAt: nowDateTime,
+  };
+
+  const newFingerprint = computeCanonicalOutputFingerprint(updatedVariant);
+  updatedVariant.fingerprint = newFingerprint;
+  updatedVariant.versionHistory.push({
+    version: variant.version,
+    status: variant.status,
+    createdAt: nowDateTime,
+    createdBy: responsibleUser,
+    justification: `Adopción explícita de base ${newBase.code} v${newBase.version} (desde v${currentBase.version}).`,
+    changesSummary: [
+      `Base actualizada de ${currentBase.code} v${currentBase.version} a ${newBase.code} v${newBase.version}.`,
+      'Personalizaciones compatibles de la variante preservadas.',
+    ],
+    fingerprint: newFingerprint,
+    baseVersionRef: `${newBase.code} v${newBase.version}`,
+    derivationKind: 'Variante autorizada',
+  });
+
+  return updatedVariant;
+}
+
 
 
 

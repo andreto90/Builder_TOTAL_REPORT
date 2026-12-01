@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   CatalogSourceFormatEntry,
   ConfiguredOutput,
@@ -41,9 +41,37 @@ import {
 } from '../domain/seedData';
 import {
   analyzeSourceStructureUpdateImpact,
+  applyNewBaseToVariant,
+  areOutputsInSameLogicalFamily,
+  buildVariantInheritanceSpec,
+  compareVariantWithBaseVersion,
   evaluateFormatDependencies,
   generateOutputArtifact,
+  resolveAssociationCountryContext,
+  resolveExactOutputForAssociation,
+  resolveFormatAssociation,
+  validateAssociationContext,
+  validateVariantIntegrity,
+  validateVariantNormativeProtection,
+  validateVersionAdoptionInAssociation,
 } from '../domain/engine';
+import {
+  computeCanonicalOutputFingerprint,
+  formatSha256Digest,
+  sha256HexFromBytes,
+} from '../domain/cryptoIntegrity';
+import { encodeTextToPhysicalBytes } from '../domain/physicalEncoding';
+import {
+  ARTIFACTS_STORAGE_KEY,
+  CORRUPT_BACKUP_KEY,
+  LEGACY_STORAGE_KEY,
+  PRIMARY_STORAGE_KEY,
+  PersistenceIssue,
+  clearSecondaryRunArtifacts,
+  loadPersistedConfiguratorState,
+  readCorruptBackupPayload,
+  savePersistedConfiguratorState,
+} from '../domain/localPersistence';
 
 export type ActiveModuleView =
   | 'dashboard'
@@ -159,18 +187,23 @@ interface ConfiguratorContextValue {
   openAssociationForOutput: (outputId: string) => void;
   preselectedAssocOutputId: string | null;
   setPreselectedAssocOutputId: (id: string | null) => void;
-  saveConfiguredOutput: (updated: ConfiguredOutput, silent?: boolean) => void;
+  saveConfiguredOutput: (updated: ConfiguredOutput, silent?: boolean) => boolean;
   deleteConfiguredOutput: (outputId: string) => boolean;
   createNewRevisionFromOutput: (baseOutputId: string, justification: string) => ConfiguredOutput | null;
   deriveVariantFromOutput: (baseOutputId: string, newCode: string, newName: string) => ConfiguredOutput | null;
+  adoptNewBaseInVariant: (variantId: string, candidateBaseId: string) => boolean;
   duplicateOutputIndependently: (baseOutputId: string, newCode: string, newName: string) => ConfiguredOutput | null;
   transitionOutputStatus: (outputId: string, nextStatus: LifecycleStatus, justification: string) => boolean;
 
   // Actions — Associations
-  saveAssociation: (assoc: FormatOutputAssociation, silent?: boolean) => void;
+  saveAssociation: (assoc: FormatOutputAssociation, silent?: boolean) => boolean;
   deleteAssociation: (assocId: string) => void;
   unlinkAssociation: (assocId: string, reason?: string) => void;
-  adoptOutputVersionInAssociation: (assocId: string, newVersion: string) => void;
+  adoptOutputVersionInAssociation: (
+    assocId: string,
+    newVersion: string,
+    targetOutputId?: string
+  ) => boolean;
 
   // Actions — Environment Distribution & Activation
   runEnvironmentAction: (
@@ -178,14 +211,17 @@ interface ConfiguratorContextValue {
     action: 'Notificar' | 'Descargar' | 'Instalar' | 'Activar' | 'Revertir'
   ) => void;
 
-  // Actions — TOTALiA Suggestions
+  // Actions — TOTALiA Suggestions & Normative Sources
   decideTotaliaSuggestion: (suggestionId: string, decision: 'Aceptada en borrador' | 'Rechazada') => void;
+  registerNormativeSourceDoc: (doc: NormativeSourceDoc) => NormativeSourceDoc;
 
   // Actions — Execution & Simulation
   executeSimulatedRun: (params: {
-    formatId: string;
-    transmissionTypeId: string;
-    modality: 'Inicial' | 'Corrección' | 'Reemplazo';
+    formatId?: string;
+    transmissionTypeId?: string;
+    modality?: 'Inicial' | 'Corrección' | 'Reemplazo';
+    configuredOutputId?: string;
+    configuredOutputVersion?: string;
     cutoffPeriod: string;
     environment: 'QA' | 'Producción';
     injectZeroBalanceError?: boolean;
@@ -193,15 +229,18 @@ interface ConfiguratorContextValue {
   }) => ExecutionRun | null;
   updateRunDeliveryState: (runId: string, nextDeliveryState: ExecutionRun['deliveryState'], ack?: string) => void;
 
-  // Persistence Export / Import / Reset
+  // Persistence Export / Import / Reset & Storage Health
+  persistenceIssue: PersistenceIssue | null;
+  clearPersistenceIssue: () => void;
+  exportCorruptPersistenceBackup: () => string | null;
+  trimPersistedRunArtifacts: () => void;
   exportDomainJson: () => string;
   importDomainJson: (rawJson: string) => boolean;
   restoreBackupSnapshot: () => boolean;
   resetDemoData: () => void;
 }
 
-const STORAGE_KEY = 'total_report_configurator_state_v15';
-const LEGACY_STORAGE_KEY = 'total_report_configurator_state_v14';
+const STORAGE_KEY = PRIMARY_STORAGE_KEY;
 const BACKUP_STORAGE_KEY = 'total_report_configurator_backup_v14';
 
 const ConfiguratorContext = createContext<ConfiguratorContextValue | undefined>(undefined);
@@ -238,18 +277,22 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
   );
   const [totaliaSuggestions, setTotaliaSuggestions] = useState<TotaliaSuggestion[]>(INITIAL_TOTALIA_SUGGESTIONS);
   const [executionRuns, setExecutionRuns] = useState<ExecutionRun[]>(INITIAL_EXECUTION_RUNS);
-  const [normativeSources] = useState<NormativeSourceDoc[]>(INITIAL_NORMATIVE_SOURCES);
+  const [normativeSources, setNormativeSources] = useState<NormativeSourceDoc[]>(INITIAL_NORMATIVE_SOURCES);
 
   const [bannerMessage, setBannerMessage] = useState<{
     type: 'success' | 'warning' | 'error' | 'info';
     text: string;
   } | null>(null);
+  const [persistenceIssue, setPersistenceIssue] = useState<PersistenceIssue | null>(null);
+  const blockStorageOverwriteRef = useRef<boolean>(false);
+  const hasHydratedRef = useRef<boolean>(false);
 
   const notify = (type: 'success' | 'warning' | 'error' | 'info', text: string) => {
     setBannerMessage({ type, text });
   };
 
   const clearBanner = () => setBannerMessage(null);
+  const clearPersistenceIssue = () => setPersistenceIssue(null);
 
   // Clear stale banners when switching top-level screens from the menu
   const setActiveModule = (m: ActiveModuleView) => {
@@ -259,35 +302,55 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setActiveModuleState(m);
   };
 
-  // Load persisted state from localStorage with non-destructive backup and catalog reconciliation
+  // Load persisted state from localStorage safely (never silently overwriting corrupt JSON)
   useEffect(() => {
     try {
-      const savedV15 = localStorage.getItem(STORAGE_KEY);
       const savedV14 = localStorage.getItem(LEGACY_STORAGE_KEY);
       if (savedV14 && !localStorage.getItem(BACKUP_STORAGE_KEY)) {
-        localStorage.setItem(BACKUP_STORAGE_KEY, savedV14);
-      }
-      const rawToLoad = savedV15 || savedV14;
-      if (rawToLoad) {
-        const parsed = JSON.parse(rawToLoad);
-        if (parsed.outputTypes) setOutputTypes(parsed.outputTypes);
-        if (parsed.configuredOutputs && Array.isArray(parsed.configuredOutputs)) {
-          const seedMap = new Map(INITIAL_CONFIGURED_OUTPUTS.map((o) => [o.id, o]));
-          const reconciledOutputs = parsed.configuredOutputs.map((o: ConfiguredOutput) => {
-            const seed = seedMap.get(o.id);
-            const normalizedCatId =
-              o.sourceCatalogEntryId === 'CAT-PE-411'
-                ? 'CAT-PE-440'
-                : o.sourceCatalogEntryId || seed?.sourceCatalogEntryId;
-            return {
-              ...o,
-              sourceCatalogEntryId: normalizedCatId,
-              selectedSourceExecutionId:
-                o.selectedSourceExecutionId || seed?.selectedSourceExecutionId,
-            };
-          });
-          setConfiguredOutputs(reconciledOutputs);
+        try {
+          localStorage.setItem(BACKUP_STORAGE_KEY, savedV14);
+        } catch {
+          // Best-effort legacy backup copy
         }
+      }
+    } catch {
+      // Handled by loadPersistedConfiguratorState below
+    }
+
+    const loadResult = loadPersistedConfiguratorState(localStorage);
+
+    if (loadResult.status === 'corrupt') {
+      blockStorageOverwriteRef.current = true;
+      setPersistenceIssue(loadResult.issue);
+      notify(
+        'error',
+        loadResult.issue?.message ||
+          'Se detectaron datos corruptos en el almacenamiento local. Se bloqueó la sobrescritura automática.'
+      );
+      hasHydratedRef.current = true;
+      return;
+    }
+
+    if (loadResult.status === 'ok' && loadResult.state) {
+      const parsed = loadResult.state as Record<string, any>;
+      if (parsed.outputTypes) setOutputTypes(parsed.outputTypes);
+      if (parsed.configuredOutputs && Array.isArray(parsed.configuredOutputs)) {
+        const seedMap = new Map(INITIAL_CONFIGURED_OUTPUTS.map((o) => [o.id, o]));
+        const reconciledOutputs = parsed.configuredOutputs.map((o: ConfiguredOutput) => {
+          const seed = seedMap.get(o.id);
+          const normalizedCatId =
+            o.sourceCatalogEntryId === 'CAT-PE-411'
+              ? 'CAT-PE-440'
+              : o.sourceCatalogEntryId || seed?.sourceCatalogEntryId;
+          return {
+            ...o,
+            sourceCatalogEntryId: normalizedCatId,
+            selectedSourceExecutionId:
+              o.selectedSourceExecutionId || seed?.selectedSourceExecutionId,
+          };
+        });
+        setConfiguredOutputs(reconciledOutputs);
+      }
         if (parsed.dataContracts && Array.isArray(parsed.dataContracts)) {
           const seedContractMap = new Map(INITIAL_DATA_CONTRACTS.map((c) => [c.id, c]));
           const mergedContracts = parsed.dataContracts.map((c: DataContract) => {
@@ -378,31 +441,55 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         }
         if (parsed.totaliaSuggestions) setTotaliaSuggestions(parsed.totaliaSuggestions);
         if (parsed.executionRuns) setExecutionRuns(parsed.executionRuns);
+        if (parsed.normativeSources && Array.isArray(parsed.normativeSources)) {
+          const existingDocIds = new Set(
+            parsed.normativeSources.map((d: NormativeSourceDoc) => d.id)
+          );
+          const missingSeedDocs = INITIAL_NORMATIVE_SOURCES.filter(
+            (d) => !existingDocIds.has(d.id)
+          );
+          setNormativeSources([...parsed.normativeSources, ...missingSeedDocs]);
+        }
       }
-    } catch {
-      // Fallback to seed data
-    }
+    hasHydratedRef.current = true;
   }, []);
 
-  // Save state changes to localStorage
+  // Save state changes to localStorage safely (separates bulky run artifacts, detects QuotaExceededError, honors corrupt-overwrite guard)
   useEffect(() => {
-    try {
-      const payload = {
-        outputTypes,
-        configuredOutputs,
-        dataContracts,
-        catalogSourceFormats,
-        regulatoryFormats,
-        receivingOrganisms,
-        associations,
-        environmentDeployments,
-        totaliaSuggestions,
-        executionRuns,
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    if (!hasHydratedRef.current) return;
+    if (blockStorageOverwriteRef.current) return;
+
+    const payload = {
+      outputTypes,
+      configuredOutputs,
+      dataContracts,
+      catalogSourceFormats,
+      regulatoryFormats,
+      receivingOrganisms,
+      associations,
+      environmentDeployments,
+      totaliaSuggestions,
+      executionRuns,
+      normativeSources,
+    };
+
+    const result = savePersistedConfiguratorState(localStorage, payload, {
+      blockOverwrite: blockStorageOverwriteRef.current,
+    });
+
+    if (result.ok) {
       setLastSavedAt(getNowTimeOnly());
-    } catch {
-      // Ignore quota errors
+      if (result.issue) {
+        setPersistenceIssue(result.issue);
+        notify(result.issue.severity, result.issue.message);
+      } else {
+        setPersistenceIssue((prev) =>
+          prev && prev.kind !== 'CORRUPT_JSON' ? null : prev
+        );
+      }
+    } else if (!result.skippedDueToGuard && result.issue) {
+      setPersistenceIssue(result.issue);
+      notify(result.issue.severity, result.issue.message);
     }
   }, [
     outputTypes,
@@ -415,6 +502,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     environmentDeployments,
     totaliaSuggestions,
     executionRuns,
+    normativeSources,
   ]);
 
   const openOutputInBuilder = (outputId: string, step = 1) => {
@@ -436,6 +524,23 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setPreselectedAssocOutputId(preselectedOutputId);
     }
     setActiveModuleState('associations');
+  };
+
+  const registerNormativeSourceDoc = (doc: NormativeSourceDoc): NormativeSourceDoc => {
+    let resolvedDoc = doc;
+    setNormativeSources((prev) => {
+      const existing = prev.find(
+        (d) =>
+          d.id === doc.id ||
+          (doc.fileName && d.fileName === doc.fileName && d.sha256 === doc.sha256)
+      );
+      if (existing) {
+        resolvedDoc = { ...existing, ...doc, id: existing.id };
+        return prev.map((d) => (d.id === existing.id ? resolvedDoc : d));
+      }
+      return [doc, ...prev];
+    });
+    return resolvedDoc;
   };
 
   const addReceivingOrganism = (org: ReceivingOrganismDefinition) => {
@@ -651,7 +756,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       status: 'Borrador',
       derivationType: 'Original',
       updatedAt: now,
-      fingerprint: `sha256:init_${Date.now().toString(16)}`,
+      fingerprint: '',
       composition: {
         fileNamePattern: `${(format.code || 'SALIDA').toLowerCase()}_{entidad}_{periodo}`,
         extension: chosenType.extension || 'csv',
@@ -717,19 +822,22 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         },
       ],
       validationRules: [],
-      versionHistory: [
-        {
-          version: '1.0',
-          status: 'Borrador',
-          createdAt: getNowDateTime(),
-          createdBy: activeUserRole,
-          justification: `Creación inicial orientada al formato de destino ${format.code || format.name} (${format.regulator}).`,
-          changesSummary: ['Estructura inicial en borrador para diseño de campos y mapeo.'],
-          fingerprint: `sha256:init_${Date.now().toString(16)}`,
-          derivationKind: 'Creación inicial',
-        },
-      ],
+      versionHistory: [],
     };
+    const canonicalInitFingerprint = computeCanonicalOutputFingerprint(newOutput);
+    newOutput.fingerprint = canonicalInitFingerprint;
+    newOutput.versionHistory = [
+      {
+        version: '1.0',
+        status: 'Borrador',
+        createdAt: getNowDateTime(),
+        createdBy: activeUserRole,
+        justification: `Creación inicial orientada al formato de destino ${format.code || format.name} (${format.regulator}).`,
+        changesSummary: ['Estructura inicial en borrador para diseño de campos y mapeo.'],
+        fingerprint: canonicalInitFingerprint,
+        derivationKind: 'Creación inicial',
+      },
+    ];
 
     setConfiguredOutputs((prev) => [newOutput, ...prev]);
     setSelectedOutputId(newOutput.id);
@@ -919,8 +1027,58 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     );
   };
 
-  const saveConfiguredOutput = (updated: ConfiguredOutput, silent = false) => {
+  const saveConfiguredOutput = (updated: ConfiguredOutput, silent = false): boolean => {
     const nowDate = getNowDate();
+    const existing = configuredOutputs.find((o) => o.id === updated.id);
+    if (existing && (existing.status === 'Publicada' || existing.status === 'Aprobada')) {
+      if (!silent) {
+        notify(
+          'error',
+          `La salida ${existing.code} v${existing.version} está en estado "${existing.status}" y es inmutable. Cree una nueva revisión en borrador para realizar cambios.`
+        );
+      }
+      return false;
+    }
+
+    // Controlled Variant Inheritance & Normative Protection enforcement (Incremento 3)
+    let resolvedVariantInheritance = updated.variantInheritance;
+    let resolvedBaseVersion = updated.baseOutputVersion;
+    if (updated.derivationType === 'Variante autorizada') {
+      const baseId = updated.variantInheritance?.baseOutputId || updated.baseOutputId;
+      const baseOutput = baseId ? configuredOutputs.find((o) => o.id === baseId) : undefined;
+
+      const integrityCheck = validateVariantIntegrity(updated, configuredOutputs, outputTypes);
+      if (integrityCheck.hasCycle) {
+        if (!silent) {
+          notify(
+            'error',
+            integrityCheck.issues.find((i) => i.code === 'CYCLE_DETECTED')?.message ||
+              'Ciclo de dependencia detectado en la herencia de la variante.'
+          );
+        }
+        return false;
+      }
+
+      const normCheck = validateVariantNormativeProtection({
+        candidateOutput: updated,
+        baseOutput,
+        previousVariant: existing,
+      });
+      if (!normCheck.allowed) {
+        notify('error', `${normCheck.summary} ${normCheck.violations[0]?.requiredProcedure || ''}`);
+        return false;
+      }
+
+      if (baseOutput) {
+        resolvedBaseVersion = resolvedBaseVersion || baseOutput.version;
+        resolvedVariantInheritance = buildVariantInheritanceSpec(
+          baseOutput,
+          updated,
+          updated.variantInheritance?.derivedAt
+        );
+      }
+    }
+
     // Synchronize Principal packageMember fileNamePattern with composition.fileNamePattern
     const syncedMembers = updated.composition.packageMembers.map((m) =>
       m.role === 'Principal'
@@ -933,28 +1091,27 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
           }
         : m
     );
-    const normalized: ConfiguredOutput = {
+    const normalizedDraft: ConfiguredOutput = {
       ...updated,
+      baseOutputVersion: resolvedBaseVersion,
+      variantInheritance: resolvedVariantInheritance,
       updatedAt: nowDate,
       composition: {
         ...updated.composition,
         packageMembers: syncedMembers,
       },
     };
+    const normalized: ConfiguredOutput = {
+      ...normalizedDraft,
+      fingerprint: computeCanonicalOutputFingerprint(normalizedDraft),
+    };
 
     setConfiguredOutputs((prev) => {
-      const existing = prev.find((o) => o.id === normalized.id);
-      if (existing && (existing.status === 'Publicada' || existing.status === 'Aprobada')) {
-        if (!silent) {
-          notify(
-            'error',
-            `La salida ${existing.code} v${existing.version} está en estado "${existing.status}" y es inmutable. Cree una nueva revisión en borrador para realizar cambios.`
-          );
-        }
+      const prevExisting = prev.find((o) => o.id === normalized.id);
+      if (prevExisting && (prevExisting.status === 'Publicada' || prevExisting.status === 'Aprobada')) {
         return prev;
       }
-      const exists = prev.some((o) => o.id === normalized.id);
-      if (exists) {
+      if (prevExisting) {
         return prev.map((o) => (o.id === normalized.id ? normalized : o));
       }
       return [normalized, ...prev];
@@ -965,6 +1122,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         `Cambios de la salida "${normalized.code}" (v${normalized.version}) guardados en este navegador (${getNowTimeOnly()}).`
       );
     }
+    return true;
   };
 
   const deleteConfiguredOutput = (outputId: string): boolean => {
@@ -1011,41 +1169,92 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const base = configuredOutputs.find((o) => o.id === baseOutputId);
     if (!base) return null;
 
-    const nextVer = bumpMinorVersion(base.version);
-    const newId = `${base.id}-REV-${nextVer.replace('.', '_')}-${Date.now().toString(36).slice(-3).toUpperCase()}`;
-    const newFingerprint = `sha256:rev_${Date.now().toString(16)}`;
+    const isVariant = base.derivationType === 'Variante autorizada';
+
+    // Ensure next minor version does not collide with any existing revision in the same logical family
+    const familyOutputs = configuredOutputs.filter((o) =>
+      areOutputsInSameLogicalFamily(o, base)
+    );
+    const existingVersions = new Set(familyOutputs.map((o) => o.version));
+    let nextVer = bumpMinorVersion(base.version);
+    while (existingVersions.has(nextVer)) {
+      nextVer = bumpMinorVersion(nextVer);
+    }
+
+    // Separate inherited base identity from variant's own revision lineage
+    const inheritedBaseId = isVariant
+      ? base.variantInheritance?.baseOutputId || base.baseOutputId
+      : base.id;
+    const inheritedBaseVersion = isVariant
+      ? base.variantInheritance?.baseOutputVersion || base.baseOutputVersion
+      : base.version;
+
+    const idPrefix = isVariant ? base.id.replace(/-REV-.+$/, '') : base.baseOutputId || base.id;
+    const newId = `${idPrefix}-REV-${nextVer.replace('.', '_')}-${Date.now().toString(36).slice(-3).toUpperCase()}`;
     const nowDate = getNowDate();
+    const nowDateTime = getNowDateTime();
+    const cloned = JSON.parse(JSON.stringify(base)) as ConfiguredOutput;
 
     const revision: ConfiguredOutput = {
-      ...JSON.parse(JSON.stringify(base)),
+      ...cloned,
       id: newId,
       version: nextVer,
       status: 'Borrador',
-      baseOutputId: base.id,
-      derivationType: 'Revisión',
+      derivationType: isVariant ? 'Variante autorizada' : 'Revisión',
+      baseOutputId: inheritedBaseId,
+      baseOutputVersion: inheritedBaseVersion,
+      previousRevisionId: base.id,
+      previousRevisionVersion: base.version,
+      variantInheritance: isVariant ? cloned.variantInheritance : undefined,
       updatedAt: nowDate,
-      fingerprint: newFingerprint,
-      versionHistory: [
-        ...base.versionHistory,
-        {
-          version: nextVer,
-          status: 'Borrador',
-          createdAt: getNowDateTime(),
-          createdBy: activeUserRole,
-          justification: justification || `Nueva revisión derivada de v${base.version}.`,
-          changesSummary: [`Revisión en borrador creada a partir de ${base.code} v${base.version}.`],
-          fingerprint: newFingerprint,
-          baseVersionRef: base.version,
-          derivationKind: 'Nueva revisión',
-        },
-      ],
+      fingerprint: '',
+      versionHistory: [...base.versionHistory],
     };
+
+    // Recompute variantInheritance against the exact inherited base so overrides stay cleanly tracked
+    if (isVariant && inheritedBaseId) {
+      const resolvedInheritedBase = configuredOutputs.find((o) => o.id === inheritedBaseId);
+      if (resolvedInheritedBase) {
+        revision.variantInheritance = buildVariantInheritanceSpec(
+          resolvedInheritedBase,
+          revision,
+          base.variantInheritance?.derivedAt
+        );
+      }
+    }
+
+    const newFingerprint = computeCanonicalOutputFingerprint(revision);
+    revision.fingerprint = newFingerprint;
+    revision.versionHistory.push({
+      version: nextVer,
+      status: 'Borrador',
+      createdAt: nowDateTime,
+      createdBy: activeUserRole,
+      justification:
+        justification ||
+        (isVariant
+          ? `Nueva revisión editable de la variante ${base.code} (desde v${base.version}, preservando herencia de base v${inheritedBaseVersion || base.baseOutputVersion || ''}).`
+          : `Nueva revisión derivada de v${base.version}.`),
+      changesSummary: isVariant
+        ? [
+            `Revisión de variante ${base.code} v${nextVer} derivada de v${base.version}.`,
+            `Herencia controlada preservada sobre base ${base.variantInheritance?.baseOutputCode || inheritedBaseId} v${inheritedBaseVersion || ''}.`,
+          ]
+        : [`Revisión en borrador creada a partir de ${base.code} v${base.version}.`],
+      fingerprint: newFingerprint,
+      baseVersionRef: isVariant
+        ? `${base.code} v${base.version} (base ${base.variantInheritance?.baseOutputCode || inheritedBaseId} v${inheritedBaseVersion || ''})`
+        : base.version,
+      derivationKind: 'Nueva revisión',
+    });
 
     setConfiguredOutputs((prev) => [revision, ...prev]);
     setSelectedOutputId(revision.id);
     notify(
       'success',
-      `Nueva revisión editable en Borrador (${revision.code} v${revision.version}) creada. Las asociaciones vigentes conservan v${base.version} hasta que decida actualizarlas.`
+      isVariant
+        ? `Nueva revisión editable de variante (${revision.code} v${revision.version}) creada preservando herencia de base v${inheritedBaseVersion || ''} y personalizaciones. La versión v${base.version} y sus asociaciones permanecen intactas.`
+        : `Nueva revisión editable en Borrador (${revision.code} v${revision.version}) creada. Las asociaciones y variantes vigentes conservan v${base.version} hasta adopción explícita.`
     );
     return revision;
   };
@@ -1056,42 +1265,140 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     newName: string
   ): ConfiguredOutput | null => {
     const base = configuredOutputs.find((o) => o.id === baseOutputId);
-    if (!base) return null;
+    if (!base) {
+      notify('error', `No se encontró la salida base "${baseOutputId}" para derivar variante.`);
+      return null;
+    }
+
+    const cleanCode = (newCode || `${base.code}-VAR`).trim();
+    const cleanName = (newName || `${base.name} (Variante)`).trim();
 
     const newId = `OUT-VAR-${Date.now().toString(36).toUpperCase()}`;
-    const newFingerprint = `sha256:var_${Date.now().toString(16)}`;
     const nowDate = getNowDate();
+    const nowDateTime = getNowDateTime();
 
-    const variant: ConfiguredOutput = {
+    const draftVariant: ConfiguredOutput = {
       ...JSON.parse(JSON.stringify(base)),
       id: newId,
-      code: newCode,
-      name: newName,
+      code: cleanCode,
+      name: cleanName,
       version: '1.0',
       status: 'Borrador',
       baseOutputId: base.id,
+      baseOutputVersion: base.version,
+      previousRevisionId: undefined,
+      previousRevisionVersion: undefined,
       derivationType: 'Variante autorizada',
       updatedAt: nowDate,
-      fingerprint: newFingerprint,
-      versionHistory: [
-        {
-          version: '1.0',
-          status: 'Borrador',
-          createdAt: getNowDateTime(),
-          createdBy: activeUserRole,
-          justification: `Variante autorizada derivada de base ${base.code} v${base.version}. Conserva vínculo con bloques compatibles.`,
-          changesSummary: [`Derivación controlada desde ${base.code} (${base.version}).`],
-          fingerprint: newFingerprint,
-          baseVersionRef: `${base.code} v${base.version}`,
-          derivationKind: 'Variante autorizada',
-        },
-      ],
+      fingerprint: '',
+      versionHistory: [],
     };
 
-    setConfiguredOutputs((prev) => [variant, ...prev]);
-    setSelectedOutputId(variant.id);
-    notify('success', `Variante autorizada "${newCode}" creada con vínculo trazable a la base ${base.code}.`);
-    return variant;
+    draftVariant.variantInheritance = buildVariantInheritanceSpec(base, draftVariant, nowDateTime);
+    const newFingerprint = computeCanonicalOutputFingerprint(draftVariant);
+    draftVariant.fingerprint = newFingerprint;
+    draftVariant.versionHistory = [
+      {
+        version: '1.0',
+        status: 'Borrador',
+        createdAt: nowDateTime,
+        createdBy: activeUserRole,
+        justification: `Variante controlada derivada de base ${base.code} v${base.version} (${base.id}). Hereda componentes compatibles por referencia y registra diferencias explícitas.`,
+        changesSummary: [
+          `Derivación controlada desde ${base.code} v${base.version}.`,
+          'Propiedades normativas protegidas bloqueadas para modificación directa en variante.',
+        ],
+        fingerprint: newFingerprint,
+        baseVersionRef: `${base.code} v${base.version}`,
+        derivationKind: 'Variante autorizada',
+      },
+    ];
+
+    const integrity = validateVariantIntegrity(
+      draftVariant,
+      [draftVariant, ...configuredOutputs],
+      outputTypes
+    );
+    if (!integrity.isValid) {
+      const firstBlocker = integrity.issues.find((i) => i.severity === 'Bloqueante');
+      notify(
+        'error',
+        firstBlocker?.message || 'No se pudo crear la variante por un conflicto de integridad.'
+      );
+      return null;
+    }
+
+    setConfiguredOutputs((prev) => [draftVariant, ...prev]);
+    setSelectedOutputId(draftVariant.id);
+    notify(
+      'success',
+      `Variante controlada "${cleanCode}" (v1.0 Borrador) creada con referencia exacta a ${base.code} v${base.version}. La base y sus consumidores permanecen intactos.`
+    );
+    return draftVariant;
+  };
+
+  const adoptNewBaseInVariant = (variantId: string, candidateBaseId: string): boolean => {
+    const variant = configuredOutputs.find((o) => o.id === variantId);
+    if (!variant || variant.derivationType !== 'Variante autorizada') {
+      notify('error', 'La salida seleccionada no es una variante controlada válida.');
+      return false;
+    }
+    if (variant.status === 'Publicada' || variant.status === 'Aprobada') {
+      notify(
+        'error',
+        `La variante ${variant.code} v${variant.version} está en estado "${variant.status}" (inmutable). Cree primero una nueva revisión de la variante en Borrador para adoptar una nueva base.`
+      );
+      return false;
+    }
+    const currentBaseId = variant.variantInheritance?.baseOutputId || variant.baseOutputId;
+    const currentBase = currentBaseId
+      ? configuredOutputs.find((o) => o.id === currentBaseId)
+      : undefined;
+    const candidateBase = configuredOutputs.find((o) => o.id === candidateBaseId);
+    if (!currentBase || !candidateBase) {
+      notify('error', 'No se pudo resolver la base actual o la nueva versión base solicitada.');
+      return false;
+    }
+    if (!areOutputsInSameLogicalFamily(currentBase, candidateBase)) {
+      notify(
+        'error',
+        `Bloqueo de integridad: "${candidateBase.code}" no pertenece a la misma línea de versiones de la base "${currentBase.code}".`
+      );
+      return false;
+    }
+    if (candidateBase.id === variant.id) {
+      notify('error', 'Ciclo de dependencia bloqueado: una variante no puede adoptarse a sí misma como base.');
+      return false;
+    }
+
+    const report = compareVariantWithBaseVersion({
+      variant,
+      currentBase,
+      candidateNewBase: candidateBase,
+      outputTypes,
+    });
+    if (!report.compatible) {
+      notify('error', report.summary);
+      return false;
+    }
+
+    const updatedVariant = applyNewBaseToVariant({
+      variant,
+      currentBase,
+      newBase: candidateBase,
+      responsibleUser: activeUserRole,
+      nowDate: getNowDate(),
+      nowDateTime: getNowDateTime(),
+    });
+
+    setConfiguredOutputs((prev) =>
+      prev.map((o) => (o.id === updatedVariant.id ? updatedVariant : o))
+    );
+    notify(
+      'success',
+      `Variante "${updatedVariant.code}" actualizada explícitamente a base ${candidateBase.code} v${candidateBase.version} (${report.changes.length} cambio(s) evaluados, ${report.preservedVariantOverrides.length} personalización(es) preservadas).`
+    );
+    return true;
   };
 
   const duplicateOutputIndependently = (
@@ -1103,7 +1410,6 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     if (!base) return null;
 
     const newId = `OUT-COPY-${Date.now().toString(36).toUpperCase()}`;
-    const newFingerprint = `sha256:copy_${Date.now().toString(16)}`;
     const nowDate = getNowDate();
 
     const clone: ConfiguredOutput = {
@@ -1114,23 +1420,30 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       version: '1.0',
       status: 'Borrador',
       baseOutputId: undefined,
+      baseOutputVersion: undefined,
+      previousRevisionId: undefined,
+      previousRevisionVersion: undefined,
+      variantInheritance: undefined,
       derivationType: 'Copia independiente',
       updatedAt: nowDate,
-      fingerprint: newFingerprint,
-      versionHistory: [
-        {
-          version: '1.0',
-          status: 'Borrador',
-          createdAt: getNowDateTime(),
-          createdBy: activeUserRole,
-          justification: `Duplicación independiente solicitada por el usuario a partir de ${base.code}.`,
-          changesSummary: [`Nueva salida independiente originada desde ${base.code}.`],
-          fingerprint: newFingerprint,
-          baseVersionRef: base.code,
-          derivationKind: 'Clonación',
-        },
-      ],
+      fingerprint: '',
+      versionHistory: [],
     };
+    const newFingerprint = computeCanonicalOutputFingerprint(clone);
+    clone.fingerprint = newFingerprint;
+    clone.versionHistory = [
+      {
+        version: '1.0',
+        status: 'Borrador',
+        createdAt: getNowDateTime(),
+        createdBy: activeUserRole,
+        justification: `Duplicación independiente solicitada por el usuario a partir de ${base.code}.`,
+        changesSummary: [`Nueva salida independiente originada desde ${base.code}.`],
+        fingerprint: newFingerprint,
+        baseVersionRef: base.code,
+        derivationKind: 'Clonación',
+      },
+    ];
 
     setConfiguredOutputs((prev) => [clone, ...prev]);
     setSelectedOutputId(clone.id);
@@ -1212,9 +1525,62 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     return true;
   };
 
-  const saveAssociation = (assoc: FormatOutputAssociation, silent = false) => {
+  const saveAssociation = (assoc: FormatOutputAssociation, silent = false): boolean => {
+    const fmt = regulatoryFormats.find((f) => f.id === assoc.formatId);
+    const trn = transmissionTypes.find((t) => t.id === assoc.transmissionTypeId);
+    const resolvedOut = resolveExactOutputForAssociation(assoc, configuredOutputs);
+    const out =
+      resolvedOut.output || configuredOutputs.find((o) => o.id === assoc.configuredOutputId);
+    const outType = outputTypes.find((t) => t.id === out?.outputTypeId);
+
+    // Enforce uniform association validation (except when retiring or running intentional conflict simulator)
+    const isIntentionalConflictDemo = assoc.code === 'ASO-SOLAPADA-CONFLICTO';
+    if (assoc.status !== 'Retirada' && !isIntentionalConflictDemo) {
+      if (!fmt || !out) {
+        if (!silent) {
+          notify(
+            'error',
+            resolvedOut.error ||
+              'No se puede guardar la asociación: el formato o la salida configurada no existen.'
+          );
+        }
+        return false;
+      }
+
+      const contextCountry = resolveAssociationCountryContext(fmt, out);
+
+      const validation = validateAssociationContext({
+        format: fmt,
+        transmissionType: trn,
+        configuredOutput: out,
+        outputType: outType,
+        entityType: assoc.entityTypeScope,
+        country: contextCountry,
+        existingAssociations: associations,
+        currentAssociationId: assoc.id,
+        proposedStatus: assoc.status,
+        proposedModality: assoc.modality,
+        proposedEnvironment: assoc.environment,
+        proposedValidFrom: assoc.validFrom,
+        proposedValidTo: assoc.validTo,
+      });
+
+      if (!validation.isValid || (assoc.status === 'Activa' && !validation.canActivate)) {
+        if (!silent) {
+          notify(
+            'error',
+            validation.blockers[0] ||
+              'La asociación no cumple las condiciones de compatibilidad y estado para guardarse.'
+          );
+        }
+        return false;
+      }
+    }
+
     const updatedAssoc: FormatOutputAssociation = {
       ...assoc,
+      configuredOutputId: out ? out.id : assoc.configuredOutputId,
+      configuredOutputVersion: out ? out.version : assoc.configuredOutputVersion,
       updatedAt: getNowDate(),
       updatedBy: activeUserRole,
     };
@@ -1228,9 +1594,10 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     if (!silent) {
       notify(
         'success',
-        `Asociación ${updatedAssoc.code} guardada en estado "${updatedAssoc.status}" apuntando a la versión v${updatedAssoc.configuredOutputVersion}.`
+        `Asociación ${updatedAssoc.code} guardada en estado "${updatedAssoc.status}" apuntando a ${out?.code || updatedAssoc.configuredOutputId} (v${updatedAssoc.configuredOutputVersion}).`
       );
     }
+    return true;
   };
 
   const deleteAssociation = (assocId: string) => {
@@ -1272,13 +1639,47 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   };
 
-  const adoptOutputVersionInAssociation = (assocId: string, newVersion: string) => {
+  const adoptOutputVersionInAssociation = (
+    assocId: string,
+    newVersion: string,
+    targetOutputId?: string
+  ): boolean => {
+    const targetAssoc = associations.find((a) => a.id === assocId);
+    if (!targetAssoc) {
+      notify('error', `La asociación solicitada (${assocId}) no existe.`);
+      return false;
+    }
+
+    const validation = validateVersionAdoptionInAssociation({
+      association: targetAssoc,
+      newVersion,
+      targetOutputId,
+      configuredOutputs,
+      regulatoryFormats,
+      transmissionTypes,
+      outputTypes,
+      existingAssociations: associations,
+    });
+
+    if (!validation.canAdopt || !validation.targetOutput) {
+      notify(
+        'error',
+        validation.blockers[0] ||
+          `No se pudo adoptar la versión v${newVersion} en la asociación ${targetAssoc.code}.`
+      );
+      return false;
+    }
+
+    const exactRevision = validation.targetOutput;
+    const preservedCount = validation.preservedConsumers.length;
+
     setAssociations((prev) =>
       prev.map((a) =>
         a.id === assocId
           ? {
               ...a,
-              configuredOutputVersion: newVersion,
+              configuredOutputId: exactRevision.id,
+              configuredOutputVersion: exactRevision.version,
               updatedAt: getNowDate(),
               updatedBy: activeUserRole,
             }
@@ -1287,8 +1688,13 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     );
     notify(
       'success',
-      `Asociación actualizada explícitamente a la versión v${newVersion}. Los demás formatos asociados conservan su versión previa.`
+      `Asociación ${targetAssoc.code} actualizada explícitamente a ${exactRevision.code} v${exactRevision.version} (ID: ${exactRevision.id}). ${
+        preservedCount > 0
+          ? `Las demás ${preservedCount} asociación(es) consumidora(s) conservan su versión previa sin alteración.`
+          : 'No existen otros consumidores afectados.'
+      }`
     );
+    return true;
   };
 
   const runEnvironmentAction = (
@@ -1436,25 +1842,38 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
             id: draftId,
             version: nextVer,
             status: 'Borrador',
-            baseOutputId: targetOutput.id,
-            derivationType: 'Revisión',
+            baseOutputId:
+              targetOutput.derivationType === 'Variante autorizada'
+                ? targetOutput.variantInheritance?.baseOutputId || targetOutput.baseOutputId
+                : targetOutput.id,
+            baseOutputVersion:
+              targetOutput.derivationType === 'Variante autorizada'
+                ? targetOutput.variantInheritance?.baseOutputVersion || targetOutput.baseOutputVersion
+                : targetOutput.version,
+            previousRevisionId: targetOutput.id,
+            previousRevisionVersion: targetOutput.version,
+            derivationType:
+              targetOutput.derivationType === 'Variante autorizada'
+                ? 'Variante autorizada'
+                : 'Revisión',
             updatedAt: nowDate,
             fields: updatedFields,
-            versionHistory: [
-              ...targetOutput.versionHistory,
-              {
-                version: nextVer,
-                status: 'Borrador',
-                createdAt: nowDateTime,
-                createdBy: `${activeUserRole} (Asistido por TOTALiA®)`,
-                justification: `Aplicación controlada de sugerencia TOTALiA: ${sug.title}`,
-                changesSummary: [`${sug.elementAffected}: ${sug.currentValue} -> ${sug.proposedValue}`],
-                fingerprint: `sha256:tot_${Date.now().toString(16)}`,
-                baseVersionRef: targetOutput.version,
-                derivationKind: 'Nueva revisión',
-              },
-            ],
+            fingerprint: '',
+            versionHistory: [...targetOutput.versionHistory],
           };
+          const canonicalTotFingerprint = computeCanonicalOutputFingerprint(newDraft);
+          newDraft.fingerprint = canonicalTotFingerprint;
+          newDraft.versionHistory.push({
+            version: nextVer,
+            status: 'Borrador',
+            createdAt: nowDateTime,
+            createdBy: `${activeUserRole} (Asistido por TOTALiA®)`,
+            justification: `Aplicación controlada de sugerencia TOTALiA: ${sug.title}`,
+            changesSummary: [`${sug.elementAffected}: ${sug.currentValue} -> ${sug.proposedValue}`],
+            fingerprint: canonicalTotFingerprint,
+            baseVersionRef: targetOutput.version,
+            derivationKind: 'Nueva revisión',
+          });
           setConfiguredOutputs((prev) => [newDraft, ...prev]);
           setSelectedOutputId(newDraft.id);
           notify(
@@ -1494,46 +1913,109 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
   };
 
   const executeSimulatedRun = (params: {
-    formatId: string;
-    transmissionTypeId: string;
-    modality: 'Inicial' | 'Corrección' | 'Reemplazo';
+    formatId?: string;
+    transmissionTypeId?: string;
+    modality?: 'Inicial' | 'Corrección' | 'Reemplazo';
+    configuredOutputId?: string;
+    configuredOutputVersion?: string;
     cutoffPeriod: string;
     environment: 'QA' | 'Producción';
     injectZeroBalanceError?: boolean;
     injectOverflowError?: boolean;
   }): ExecutionRun | null => {
-    const assoc = associations.find(
-      (a) =>
-        a.formatId === params.formatId &&
-        a.transmissionTypeId === params.transmissionTypeId &&
-        a.modality === params.modality &&
-        a.environment === params.environment &&
-        a.status === 'Activa'
-    );
+    let assoc: FormatOutputAssociation | undefined;
+    let output: ConfiguredOutput | null = null;
+    let fmt: RegulatoryFormat | undefined;
+    let daque: DaqueFormatProfile | undefined;
 
-    if (!assoc) {
-      notify(
-        'error',
-        'No se encontró una asociación activa única para el contexto solicitado. Verifique la pantalla D. Formatos y asociaciones.'
-      );
-      return null;
+    // Mode 1: Direct execution of a ConfiguredOutput (Custom output without regulatory association, or controlled draft test)
+    if (params.configuredOutputId && !params.formatId) {
+      const exactOut = configuredOutputs.find((o) => {
+        if (o.id !== params.configuredOutputId) return false;
+        if (params.configuredOutputVersion && o.version !== params.configuredOutputVersion) {
+          return false;
+        }
+        return true;
+      });
+
+      if (!exactOut) {
+        const byId = configuredOutputs.find((o) => o.id === params.configuredOutputId);
+        if (byId && params.configuredOutputVersion && byId.version !== params.configuredOutputVersion) {
+          notify(
+            'error',
+            `La salida "${byId.code}" (${byId.id}) tiene versión v${byId.version} y no coincide con la versión solicitada v${params.configuredOutputVersion}. No se ejecuta otra versión silenciosamente.`
+          );
+          return null;
+        }
+        notify('error', 'La salida configurada seleccionada para ejecución directa no existe.');
+        return null;
+      }
+
+      output = exactOut;
+      // Do NOT assign regulatoryFormats[0] or daqueProfiles[0] when no regulatory format is associated
+      fmt = undefined;
+      daque = undefined;
+    } else {
+      // Mode 2: Execution via Regulatory Format & Active Association
+      if (!params.formatId) {
+        notify('error', 'Debe indicar un formato regulatorio o una salida configurada para ejecutar.');
+        return null;
+      }
+
+      const transId = params.transmissionTypeId || 'TX-ORDINARIO';
+      const mod = params.modality || 'Inicial';
+
+      const resolution = resolveFormatAssociation({
+        associations,
+        formatId: params.formatId,
+        transmissionTypeId: transId,
+        modality: mod,
+        environment: params.environment,
+        cutoffPeriod: params.cutoffPeriod,
+      });
+
+      if (resolution.status !== 'Coincidencia única' || !resolution.resolvedAssociation) {
+        notify('error', resolution.diagnosticMessage);
+        return null;
+      }
+
+      const resolvedAssoc = resolution.resolvedAssociation;
+      assoc = resolvedAssoc;
+
+      // Strict exact version resolution: NEVER fall back silently to a different version
+      const exactResolved = resolveExactOutputForAssociation(resolvedAssoc, configuredOutputs);
+      if (!exactResolved.output) {
+        notify(
+          'error',
+          exactResolved.error ||
+            'La versión exacta de la salida configurada referenciada por la asociación no existe.'
+        );
+        return null;
+      }
+
+      output = exactResolved.output;
+
+      if (
+        output.status === 'Borrador' ||
+        output.status === 'En revisión' ||
+        output.status === 'Descontinuada'
+      ) {
+        notify(
+          'error',
+          `Bloqueo operativo: La asociación activa "${resolvedAssoc.code}" apunta a la salida "${output.code}" (v${output.version}) en estado "${output.status}". Una salida en estado "${output.status}" no puede ejecutarse como configuración activa vigente; utilice el modo de prueba controlada directa o apruebe y publique primero la salida.`
+        );
+        return null;
+      }
+
+      fmt = regulatoryFormats.find((f) => f.id === resolvedAssoc.formatId);
+      daque = resolvedAssoc.daqueProfileId
+        ? daqueProfiles.find((d) => d.id === resolvedAssoc.daqueProfileId)
+        : undefined;
     }
 
-    const output =
-      configuredOutputs.find(
-        (o) => o.id === assoc.configuredOutputId && o.version === assoc.configuredOutputVersion
-      ) || configuredOutputs.find((o) => o.id === assoc.configuredOutputId);
-
-    if (!output) {
-      notify('error', 'La salida configurada referenciada por la asociación no existe.');
-      return null;
-    }
-
-    const outType = outputTypes.find((t) => t.id === output.outputTypeId) || outputTypes[0];
-    const fmt = regulatoryFormats.find((f) => f.id === params.formatId);
-    const daque = daqueProfiles.find((d) => d.id === assoc.daqueProfileId);
+    const outType = outputTypes.find((t) => t.id === output!.outputTypeId) || outputTypes[0];
     const baseContract =
-      dataContracts.find((c) => c.id === output.dataContractId) || dataContracts[0];
+      dataContracts.find((c) => c.id === output!.dataContractId) || dataContracts[0];
 
     const contractForRun: DataContract =
       params.injectZeroBalanceError || params.injectOverflowError
@@ -1565,7 +2047,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       entidad: globalEntity,
       context: {
         entidad: globalEntity.replace(/\s+/g, '_'),
-        formato: fmt?.code || 'DEMO-01',
+        formato: fmt?.code || output.code,
         periodo: params.cutoffPeriod,
         version: output.version,
       },
@@ -1575,6 +2057,12 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const warningCount = artifact.findings.filter((f) => f.severity === 'Advertencia').length;
     const computedState = artifact.readinessMatrix.deliveryReadinessStatus.state;
 
+    const physicalEncoded =
+      artifact.encodedBytes ??
+      encodeTextToPhysicalBytes(artifact.content, output.composition.encoding).bytes;
+    const realSha256 =
+      artifact.sha256Hash || formatSha256Digest(sha256HexFromBytes(physicalEncoded));
+
     const newRun: ExecutionRun = {
       id: `RUN-${Date.now().toString(36).toUpperCase()}`,
       runCode: `DEMO-GEN-00${executionRuns.length + 43}`,
@@ -1582,14 +2070,15 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       entityScope: globalEntity,
       environment: params.environment,
       cutoffPeriod: params.cutoffPeriod,
-      formatId: params.formatId,
-      transmissionTypeId: params.transmissionTypeId,
-      modality: params.modality,
-      associationId: assoc.id,
+      formatId: fmt?.id || '',
+      transmissionTypeId: assoc?.transmissionTypeId || params.transmissionTypeId || '',
+      modality: assoc?.modality || params.modality || 'Inicial',
+      associationId: assoc?.id || '',
       configuredOutputId: output.id,
       configuredOutputVersion: output.version,
-      deliveryChannelId: assoc.deliveryChannelId,
-      daqueProfileId: assoc.daqueProfileId,
+      deliveryChannelId:
+        assoc?.deliveryChannelId || output.defaultDeliveryChannelId || 'CHAN-MANUAL-01',
+      daqueProfileId: daque?.id || '',
       snapshotId: baseContract.snapshotId,
       sourceExecutionBatchId: artifact.sourceExecutionBatchId,
       sourceExecutionSummary: artifact.sourceExecutionSummary,
@@ -1601,7 +2090,10 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       generatedFileName: artifact.fileName,
       generatedFileContent: artifact.content,
       generatedMimeType: artifact.mimeType,
-      sha256Hash: `sha256:${Date.now().toString(16)}a8f41209c3b1`,
+      generatedEncoding: output.composition.encoding,
+      generatedByteLength: artifact.byteLength ?? physicalEncoded.length,
+      sha256Hash: realSha256,
+      hashVerificationStatus: 'SHA-256 verificado',
       binaryRuntimeFingerprint: `TÓTAL REPORT® Core v8.4.2 · ${outType.engineHash.slice(0, 22)}`,
       configFingerprint: output.fingerprint,
       isPreloadedDemo: false,
@@ -1623,7 +2115,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     } else {
       notify(
         'success',
-        `Ejecución ${newRun.runCode} completada con 0 bloqueos. Archivo físico ${newRun.generatedFileName} generado y disponible para descarga.`
+        `Ejecución ${newRun.runCode} completada con 0 bloqueos (${output.code} v${output.version}). Archivo físico ${newRun.generatedFileName} generado y disponible para descarga.`
       );
     }
     return newRun;
@@ -1661,6 +2153,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         environmentDeployments,
         totaliaSuggestions,
         executionRuns,
+        normativeSources,
       },
       null,
       2
@@ -1680,6 +2173,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       if (parsed.catalogSourceFormats) setCatalogSourceFormats(parsed.catalogSourceFormats);
       if (parsed.associations) setAssociations(parsed.associations);
       if (parsed.environmentDeployments) setEnvironmentDeployments(parsed.environmentDeployments);
+      if (parsed.normativeSources) setNormativeSources(parsed.normativeSources);
       notify('success', 'Repositorio de configuraciones importado y verificado correctamente.');
       return true;
     } catch {
@@ -1688,14 +2182,37 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   };
 
+  const exportCorruptPersistenceBackup = (): string | null => {
+    return readCorruptBackupPayload(localStorage);
+  };
+
+  const trimPersistedRunArtifacts = () => {
+    try {
+      clearSecondaryRunArtifacts(localStorage);
+      setPersistenceIssue(null);
+      notify(
+        'success',
+        'Caché secundario de archivos generados depurado. La configuración principal y metadatos de corridas se conservan intactos.'
+      );
+    } catch {
+      notify('error', 'No fue posible depurar el caché secundario de archivos en este navegador.');
+    }
+  };
+
   const restoreBackupSnapshot = (): boolean => {
     try {
-      const backup = localStorage.getItem(BACKUP_STORAGE_KEY);
+      const backup =
+        localStorage.getItem(BACKUP_STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
       if (!backup) {
         notify('info', 'No se encontró una instantánea previa de migración en este navegador.');
         return false;
       }
-      return importDomainJson(backup);
+      const restored = importDomainJson(backup);
+      if (restored) {
+        blockStorageOverwriteRef.current = false;
+        setPersistenceIssue(null);
+      }
+      return restored;
     } catch {
       notify('error', 'No fue posible restaurar la instantánea previa.');
       return false;
@@ -1703,7 +2220,15 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
   };
 
   const resetDemoData = () => {
-    localStorage.removeItem(STORAGE_KEY);
+    blockStorageOverwriteRef.current = false;
+    setPersistenceIssue(null);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(ARTIFACTS_STORAGE_KEY);
+      localStorage.removeItem(CORRUPT_BACKUP_KEY);
+    } catch {
+      // ignore cleanup error on restricted storage
+    }
     setOutputTypes(INITIAL_OUTPUT_TYPES);
     setConfiguredOutputs(INITIAL_CONFIGURED_OUTPUTS);
     setDataContracts(INITIAL_DATA_CONTRACTS);
@@ -1714,6 +2239,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setEnvironmentDeployments(INITIAL_ENVIRONMENT_DEPLOYMENTS);
     setTotaliaSuggestions(INITIAL_TOTALIA_SUGGESTIONS);
     setExecutionRuns(INITIAL_EXECUTION_RUNS);
+    setNormativeSources(INITIAL_NORMATIVE_SOURCES);
     setSelectedOutputId('OUT-CSV-DEMO-A');
     notify('info', 'Datos de demostración restaurados al estado inicial de fábrica.');
   };
@@ -1778,6 +2304,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         deleteConfiguredOutput,
         createNewRevisionFromOutput,
         deriveVariantFromOutput,
+        adoptNewBaseInVariant,
         duplicateOutputIndependently,
         transitionOutputStatus,
         saveAssociation,
@@ -1786,8 +2313,13 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         adoptOutputVersionInAssociation,
         runEnvironmentAction,
         decideTotaliaSuggestion,
+        registerNormativeSourceDoc,
         executeSimulatedRun,
         updateRunDeliveryState,
+        persistenceIssue,
+        clearPersistenceIssue,
+        exportCorruptPersistenceBackup,
+        trimPersistedRunArtifacts,
         exportDomainJson,
         importDomainJson,
         restoreBackupSnapshot,

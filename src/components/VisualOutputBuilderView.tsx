@@ -33,18 +33,30 @@ import {
 } from 'lucide-react';
 import { useConfigurator } from '../context/ConfiguratorContext';
 import {
+  NORMATIVE_PROTECTED_FIELD_PROPS,
+  buildVariantInheritanceSpec,
+  compareVariantWithBaseVersion,
   evaluateAndFormatField,
+  findSimilarReusableOutputs,
   generateOutputArtifact,
   getCutoffDateForPeriod,
   getPeriodSyncedDemoRows,
+  isRegulatoryConfiguredOutput,
   measureFieldLength,
   proposeFieldMappings,
   resolveDynamicFileName,
+  validateVariantIntegrity,
 } from '../domain/engine';
+import { computeCanonicalOutputFingerprint } from '../domain/cryptoIntegrity';
+import {
+  buildMimeTypeWithCharset,
+  encodeTextToPhysicalBytes,
+} from '../domain/physicalEncoding';
 import { AMERICAS_AND_EUROPE_COUNTRIES } from '../domain/jurisdictionsCatalog';
 import {
   AppliedAnnexInterpretationResult,
   NormativeAnnexInterpretation,
+  applyAcceptedNormativeDiffToRevision,
 } from '../domain/annexInterpreterTypes';
 import {
   ConfiguredOutput,
@@ -56,7 +68,12 @@ import {
   ValidationLayer,
 } from '../domain/types';
 import { HelpTooltip } from './HelpTooltip';
-import { NormativeAnnexImportPanel } from './NormativeAnnexImportPanel';
+import {
+  NormativeAnnexImportPanel,
+  ScenarioANewNormConfirmPayload,
+  ScenarioBUpdateRevisionConfirmPayload,
+} from './NormativeAnnexImportPanel';
+import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { Step3DataOriginView } from './Step3DataOriginView';
 import { TotalReportLogo } from './TotalReportLogo';
 import {
@@ -86,12 +103,14 @@ export const VisualOutputBuilderView: React.FC = () => {
     catalogSourceFormats,
     deliveryChannels,
     regulatoryFormats,
+    receivingOrganisms,
     associations,
     daqueProfiles,
     executionRuns,
     normativeSources,
     globalEntity,
     globalPeriod,
+    activeUserRole,
     lastSavedAt,
     saveConfiguredOutput,
     saveOutputType,
@@ -101,8 +120,17 @@ export const VisualOutputBuilderView: React.FC = () => {
     registerStructureForCatalogEntry,
     addExecutionBatchToContract,
     createNewRevisionFromOutput,
+    deriveVariantFromOutput,
+    adoptNewBaseInVariant,
+    duplicateOutputIndependently,
     transitionOutputStatus,
     openAssociationForOutput,
+    openOutputInBuilder,
+    setActiveModule,
+    registerNormativeSourceDoc,
+    addReceivingOrganism,
+    createRegulatoryFormat,
+    editRegulatoryFormat,
     notify,
   } = useConfigurator();
 
@@ -145,10 +173,14 @@ export const VisualOutputBuilderView: React.FC = () => {
     if (isImmutable) {
       notify(
         'warning',
-        'Esta versión es inmutable. Cree una nueva revisión antes de importar un anexo normativo.'
+        'Esta versión es inmutable. Seleccione "Escenario B · Actualización de norma existente" para crear una nueva revisión en Borrador.'
       );
       return;
     }
+    const registeredDoc = applied.normativeSourceDoc
+      ? registerNormativeSourceDoc(applied.normativeSourceDoc)
+      : undefined;
+
     updateDraft((prev) => ({
       ...prev,
       name: applied.draft.name || prev.name,
@@ -160,15 +192,32 @@ export const VisualOutputBuilderView: React.FC = () => {
           ? applied.matchedRegulatorName
           : prev.regulator,
       outputTypeId: applied.matchedOutputTypeId || prev.outputTypeId,
-      fields: applied.draft.fields,
+      fields: applied.draft.fields.map((f) => ({
+        ...f,
+        sourceDocId: f.sourceDocId || registeredDoc?.id,
+      })),
       validationRules:
         applied.draft.validationRules.length > 0
-          ? applied.draft.validationRules
+          ? applied.draft.validationRules.map((r) => ({
+              ...r,
+              sourceDocId: r.sourceDocId || registeredDoc?.id,
+            }))
           : prev.validationRules,
       composition: {
         ...prev.composition,
         ...applied.draft.composition,
       },
+      defaultDeliveryChannelId:
+        applied.draft.defaultDeliveryChannelId || prev.defaultDeliveryChannelId,
+      signatureServiceRef:
+        applied.draft.signatureServiceRef || prev.signatureServiceRef,
+      encryptionPolicy:
+        applied.draft.encryptionPolicy || prev.encryptionPolicy,
+      deliveryConditionsNote:
+        applied.draft.deliveryConditionsNote ?? prev.deliveryConditionsNote,
+      sourceDocIds: registeredDoc
+        ? Array.from(new Set([...(prev.sourceDocIds || []), registeredDoc.id]))
+        : prev.sourceDocIds,
       csvParamsOverride: applied.draft.csvParamsOverride ?? prev.csvParamsOverride,
       txtParamsOverride: applied.draft.txtParamsOverride ?? prev.txtParamsOverride,
       xmlParamsOverride: applied.draft.xmlParamsOverride ?? prev.xmlParamsOverride,
@@ -185,7 +234,72 @@ export const VisualOutputBuilderView: React.FC = () => {
         : '';
     notify(
       interp.uninterpretedItems.length > 0 ? 'warning' : 'success',
-      `TOTALiA® aplicó ${applied.draft.fields.length} campo(s) y ${applied.draft.validationRules.length} validación(es) desde "${interp.sourceFileName}".${pendingMsg}`
+      `TOTALiA® aplicó ${applied.draft.fields.length} campo(s) y ${applied.draft.validationRules.length} validación(es) desde "${interp.sourceFileName}"${registeredDoc ? ` (${registeredDoc.id})` : ''}.${pendingMsg}`
+    );
+  };
+
+  const handleConfirmAnnexScenarioA = (payload: ScenarioANewNormConfirmPayload) => {
+    const registeredDoc = registerNormativeSourceDoc(payload.normativeSourceDoc);
+    if (payload.newOrganismToRegister) {
+      addReceivingOrganism(payload.newOrganismToRegister);
+    }
+    if (payload.newFormatToRegister) {
+      createRegulatoryFormat(payload.newFormatToRegister);
+    }
+    if (!isImmutable && !payload.newFormatToRegister && !payload.newOrganismToRegister) {
+      handleApplyAnnexToDraft(payload.interpretation, {
+        ...payload.applied,
+        normativeSourceDoc: registeredDoc,
+      });
+      return;
+    }
+    const newDraft = {
+      ...payload.applied.draft,
+      status: 'Borrador' as const,
+      sourceDocIds: Array.from(
+        new Set([...(payload.applied.draft.sourceDocIds || []), registeredDoc.id])
+      ),
+    };
+    saveConfiguredOutput(newDraft, true);
+    setShowAnnexImportModal(false);
+    openOutputInBuilder(newDraft.id, 1);
+    notify(
+      'success',
+      `Nueva normatividad incorporada en Borrador (${newDraft.code} v${newDraft.version}) con evidencia documental ${registeredDoc.id}.`
+    );
+  };
+
+  const handleConfirmAnnexScenarioB = (payload: ScenarioBUpdateRevisionConfirmPayload) => {
+    const registeredDoc = registerNormativeSourceDoc(payload.normativeSourceDoc);
+    if (payload.formatToVersionUpdate) {
+      editRegulatoryFormat(
+        payload.formatToVersionUpdate.updatedFormat,
+        true,
+        payload.formatToVersionUpdate.changeSummary
+      );
+    }
+    const createdRev = createNewRevisionFromOutput(
+      payload.targetOutput.id,
+      `Actualización normativa desde "${payload.interpretation.sourceFileName}" (${payload.acceptedDiffIds.length} cambio(s) aceptados por ${activeUserRole}).`
+    );
+    if (!createdRev) return;
+    const { updatedRevision, appliedCount } = applyAcceptedNormativeDiffToRevision({
+      baseRevisionDraft: createdRev,
+      interpretation: payload.interpretation,
+      comparison: payload.comparison,
+      acceptedDiffIds: payload.acceptedDiffIds,
+      normativeSourceDoc: registeredDoc,
+      outputTypes,
+      deliveryChannels,
+      fieldOverrides: payload.fieldOverrides,
+      validationOverrides: payload.validationOverrides,
+    });
+    saveConfiguredOutput(updatedRevision, true);
+    setShowAnnexImportModal(false);
+    openOutputInBuilder(updatedRevision.id, 2);
+    notify(
+      'success',
+      `Revisión ${updatedRevision.code} v${updatedRevision.version} creada en Borrador con ${appliedCount} cambio(s) aceptado(s). Versión previa v${payload.targetOutput.version} preservada.`
     );
   };
 
@@ -215,9 +329,111 @@ export const VisualOutputBuilderView: React.FC = () => {
     ) {
       setSelectedFieldId(currentStoredOutput.fields[0].id);
     }
-  }, [currentStoredOutput.id, currentStoredOutput.version, currentStoredOutput.status]);
+  }, [
+    currentStoredOutput.id,
+    currentStoredOutput.version,
+    currentStoredOutput.status,
+    currentStoredOutput.baseOutputId,
+    currentStoredOutput.baseOutputVersion,
+    currentStoredOutput.variantInheritance?.lastBaseSyncAt,
+  ]);
 
   const isImmutable = draft.status === 'Publicada' || draft.status === 'Aprobada';
+  const isRegulatoryVariant =
+    draft.derivationType === 'Variante autorizada' && isRegulatoryConfiguredOutput(draft);
+
+  const [showBuilderSimilarity, setShowBuilderSimilarity] = useState<boolean>(false);
+  const [showVariantBaseCompare, setShowVariantBaseCompare] = useState<boolean>(false);
+  const [normativeLockWarning, setNormativeLockWarning] = useState<string | null>(null);
+
+  const variantIntegrity = useMemo(() => {
+    if (draft.derivationType !== 'Variante autorizada') return null;
+    return validateVariantIntegrity(draft, configuredOutputs, outputTypes);
+  }, [draft, configuredOutputs, outputTypes]);
+
+  const liveVariantSpec = useMemo(() => {
+    if (draft.derivationType !== 'Variante autorizada') return null;
+    if (variantIntegrity?.resolvedBase) {
+      return buildVariantInheritanceSpec(
+        variantIntegrity.resolvedBase,
+        draft,
+        draft.variantInheritance?.derivedAt
+      );
+    }
+    return draft.variantInheritance || null;
+  }, [draft, variantIntegrity]);
+
+  const variantBaseCompatibility = useMemo(() => {
+    if (
+      draft.derivationType !== 'Variante autorizada' ||
+      !variantIntegrity?.resolvedBase ||
+      !variantIntegrity?.newerPublishedBase
+    ) {
+      return null;
+    }
+    return compareVariantWithBaseVersion({
+      variant: draft,
+      currentBase: variantIntegrity.resolvedBase,
+      candidateNewBase: variantIntegrity.newerPublishedBase,
+      outputTypes,
+    });
+  }, [draft, variantIntegrity, outputTypes]);
+
+  const builderSimilarityReport = useMemo(() => {
+    if (!showBuilderSimilarity) return null;
+    return findSimilarReusableOutputs({
+      query: {
+        excludeOutputId: draft.id,
+        code: draft.code,
+        name: draft.name,
+        purpose: draft.purpose,
+        jurisdiction: draft.jurisdiction,
+        regulator: draft.regulator,
+        outputTypeId: draft.outputTypeId,
+        composition: draft.composition,
+        fields: draft.fields,
+        validationRules: draft.validationRules,
+        defaultDeliveryChannelId: draft.defaultDeliveryChannelId,
+        signatureServiceRef: draft.signatureServiceRef,
+        encryptionPolicy: draft.encryptionPolicy,
+        dataContractId: draft.dataContractId,
+      },
+      configuredOutputs,
+      outputTypes,
+      associations,
+      formats: regulatoryFormats,
+      dataContracts,
+      minScore: 30,
+    });
+  }, [
+    showBuilderSimilarity,
+    draft,
+    configuredOutputs,
+    outputTypes,
+    associations,
+    regulatoryFormats,
+    dataContracts,
+  ]);
+
+  const isFieldNormativeLocked = (field: StructureField): boolean =>
+    isRegulatoryVariant && field.protectionClass === 'Normativa protegida';
+
+  const isRuleNormativeLocked = (rule: OutputValidationRule): boolean =>
+    isRegulatoryVariant && Boolean(rule.isNormativeProtected);
+
+  const handleGoToBaseNormativeRevision = () => {
+    const baseOut = variantIntegrity?.resolvedBase;
+    if (baseOut) {
+      openOutputInBuilder(baseOut.id, 1);
+      setActiveModule('governance');
+      notify(
+        'info',
+        `Procedimiento de cambio normativo: cree una nueva revisión sobre la base "${baseOut.code}" (v${baseOut.version}) en Módulo E y luego adopte la nueva base en la variante "${draft.code}".`
+      );
+    } else {
+      setActiveModule('governance');
+    }
+  };
 
   // Helper that updates local draft (pure state updater without side effects)
   const updateDraft = (updater: (prev: ConfiguredOutput) => ConfiguredOutput) => {
@@ -226,7 +442,7 @@ export const VisualOutputBuilderView: React.FC = () => {
       const next = updater(prev);
       return {
         ...next,
-        fingerprint: `sha256:${next.code.toLowerCase()}_v${next.version.replace('.', '_')}_${next.fields.length}f_${next.validationRules.length}r`,
+        fingerprint: computeCanonicalOutputFingerprint(next),
       };
     });
   };
@@ -257,14 +473,31 @@ export const VisualOutputBuilderView: React.FC = () => {
     [selectedDataContract, globalPeriod]
   );
 
-  const linkedAssociations = useMemo(
+  // Strictly separate direct associations of this output/variant from independent base associations
+  const directAssociations = useMemo(
+    () => associations.filter((a) => a.configuredOutputId === draft.id),
+    [associations, draft.id]
+  );
+
+  const resolvedInheritedBaseId =
+    draft.derivationType === 'Variante autorizada'
+      ? draft.variantInheritance?.baseOutputId || draft.baseOutputId
+      : undefined;
+
+  const baseAssociations = useMemo(
     () =>
-      associations.filter(
-        (a) =>
-          a.configuredOutputId === draft.id ||
-          (draft.baseOutputId && a.configuredOutputId === draft.baseOutputId)
-      ),
-    [associations, draft.id, draft.baseOutputId]
+      resolvedInheritedBaseId
+        ? associations.filter((a) => a.configuredOutputId === resolvedInheritedBaseId)
+        : [],
+    [associations, resolvedInheritedBaseId]
+  );
+
+  const inheritedBaseOutput = useMemo(
+    () =>
+      resolvedInheritedBaseId
+        ? configuredOutputs.find((o) => o.id === resolvedInheritedBaseId)
+        : undefined,
+    [configuredOutputs, resolvedInheritedBaseId]
   );
 
   const activeCatalogEntry = useMemo(() => {
@@ -288,18 +521,16 @@ export const VisualOutputBuilderView: React.FC = () => {
   ]);
 
   const activeFormat = useMemo(() => {
-    const firstAssoc = linkedAssociations[0];
-    return (
-      regulatoryFormats.find((f) => f.id === firstAssoc?.formatId) || regulatoryFormats[0]
-    );
-  }, [linkedAssociations, regulatoryFormats]);
+    const firstAssoc = directAssociations[0];
+    if (!firstAssoc) return undefined;
+    return regulatoryFormats.find((f) => f.id === firstAssoc.formatId);
+  }, [directAssociations, regulatoryFormats]);
 
   const activeDaqueProfile = useMemo(() => {
-    const firstAssoc = linkedAssociations[0];
-    return (
-      daqueProfiles.find((d) => d.id === firstAssoc?.daqueProfileId) || daqueProfiles[0]
-    );
-  }, [linkedAssociations, daqueProfiles]);
+    const firstAssoc = directAssociations[0];
+    if (!firstAssoc) return undefined;
+    return daqueProfiles.find((d) => d.id === firstAssoc.daqueProfileId);
+  }, [directAssociations, daqueProfiles]);
 
   const fileNameContext = useMemo(
     () => ({
@@ -803,6 +1034,19 @@ export const VisualOutputBuilderView: React.FC = () => {
 
   const handleUpdateField = (fieldId: string, patch: Partial<StructureField>) => {
     if (isImmutable) return;
+    const targetField = draft.fields.find((f) => f.id === fieldId);
+    if (targetField && isFieldNormativeLocked(targetField)) {
+      const blockedKeys = Object.keys(patch).filter((k) =>
+        NORMATIVE_PROTECTED_FIELD_PROPS.includes(k as keyof StructureField)
+      );
+      if (blockedKeys.length > 0) {
+        const msg = `Bloqueo normativo: El campo "${targetField.technicalName}" tiene clase "Normativa protegida" y no puede modificar [${blockedKeys.join(', ')}] desde una variante regulatoria. Gestione este cambio mediante una nueva revisión normativa sobre la salida base.`;
+        setNormativeLockWarning(msg);
+        notify('error', msg);
+        return;
+      }
+    }
+    setNormativeLockWarning(null);
     updateDraft((prev) => {
       const updatedFields = prev.fields.map((f) => {
         if (f.id !== fieldId) return f;
@@ -924,6 +1168,13 @@ export const VisualOutputBuilderView: React.FC = () => {
 
   const handleDeleteField = (fieldId: string) => {
     if (isImmutable || draft.fields.length <= 1) return;
+    const targetField = draft.fields.find((f) => f.id === fieldId);
+    if (targetField && isFieldNormativeLocked(targetField)) {
+      const msg = `Bloqueo normativo: El campo "${targetField.technicalName}" tiene clase "Normativa protegida" y no puede eliminarse desde una variante regulatoria. Use el procedimiento de revisión normativa sobre la salida base.`;
+      setNormativeLockWarning(msg);
+      notify('error', msg);
+      return;
+    }
     updateDraft((prev) => {
       const remaining = prev.fields
         .filter((f) => f.id !== fieldId)
@@ -1114,7 +1365,14 @@ export const VisualOutputBuilderView: React.FC = () => {
       );
       return;
     }
-    const blob = new Blob([compiledResult.content], { type: compiledResult.mimeType });
+    const physicalBytes =
+      compiledResult.encodedBytes ??
+      encodeTextToPhysicalBytes(compiledResult.content, draft.composition.encoding).bytes;
+    const mimeType = buildMimeTypeWithCharset(
+      compiledResult.mimeType,
+      draft.composition.encoding
+    );
+    const blob = new Blob([physicalBytes.slice()], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1123,7 +1381,7 @@ export const VisualOutputBuilderView: React.FC = () => {
     URL.revokeObjectURL(url);
     notify(
       'success',
-      `Archivo físico "${compiledResult.fileName}" generado y descargado correctamente.`
+      `Archivo físico "${compiledResult.fileName}" (${draft.composition.encoding}, ${physicalBytes.length} bytes) generado y descargado correctamente.`
     );
   };
 
@@ -1297,8 +1555,8 @@ export const VisualOutputBuilderView: React.FC = () => {
                 Modo consulta: Esta versión (v{draft.version}) está {draft.status} y protegida contra edición directa
               </div>
               <p className="mt-0.5 text-amber-900">
-                {linkedAssociations.length > 0
-                  ? `Actualmente está asociada a ${linkedAssociations.length} formato(s) regulatorio(s) (${linkedAssociations
+                {directAssociations.length > 0
+                  ? `Actualmente está asociada directamente a ${directAssociations.length} formato(s) regulatorio(s) (${directAssociations
                       .map((a) => regulatoryFormats.find((f) => f.id === a.formatId)?.code || a.code)
                       .join(', ')}). Para modificar campos, mapeos o reglas sin afectar las entregas vigentes, cree una nueva revisión en borrador.`
                   : 'Las versiones aprobadas o publicadas no se modifican directamente para preservar la auditoría regulatoria.'}
@@ -1388,29 +1646,40 @@ export const VisualOutputBuilderView: React.FC = () => {
                     1. Destino Regulatorio (Módulo D)
                   </span>
                   <span className="px-1.5 py-0.2 rounded bg-blue-200 text-blue-900 text-[9px] font-bold">
-                    {linkedAssociations.length > 0 ? `${linkedAssociations.length} asociación(es)` : 'Sin asociar'}
+                    {directAssociations.length > 0
+                      ? `${directAssociations.length} asociación(es) directa(s)`
+                      : '0 asociaciones directas'}
                   </span>
                 </div>
                 <div
                   className="mt-1 font-bold text-slate-900 truncate"
                   title={
-                    linkedAssociations.length > 0
+                    directAssociations.length > 0 && activeFormat
                       ? `${activeFormat.code} — ${activeFormat.name}`
-                      : 'Pendiente de vincular en Módulo D'
+                      : 'Sin formato regulatorio asociado directamente (Contexto propio de la salida)'
                   }
                 >
-                  {linkedAssociations.length > 0
+                  {directAssociations.length > 0 && activeFormat
                     ? `${activeFormat.code} — ${activeFormat.name}`
-                    : 'Formato regulatorio pendiente de vincular en Módulo D'}
+                    : 'Sin formato regulatorio asociado directamente (Contexto propio)'}
                 </div>
                 <div className="text-[11px] text-slate-600 mt-0.5">
                   Canal / Transmisión:{' '}
                   <strong className="text-slate-800">
-                    {linkedAssociations[0]?.transmissionTypeId
-                      ? `${linkedAssociations[0].transmissionTypeId} (${linkedAssociations[0].environment})`
+                    {directAssociations[0]?.transmissionTypeId
+                      ? `${directAssociations[0].transmissionTypeId} (${directAssociations[0].environment})`
                       : 'A definir en asociaciones'}
                   </strong>
                 </div>
+                {draft.derivationType === 'Variante autorizada' && baseAssociations.length > 0 && (
+                  <div className="text-[10px] text-slate-500 mt-1 pt-1 border-t border-blue-200/70">
+                    Referencia independiente de la base{' '}
+                    <span className="font-mono font-semibold text-slate-700">
+                      {inheritedBaseOutput?.code || draft.variantInheritance?.baseOutputCode || 'base'}
+                    </span>
+                    : {baseAssociations.length} asociación(es) propia(s) de la base (no vinculadas a esta variante).
+                  </div>
+                )}
               </div>
 
               {/* 2. ESTRUCTURA DE SALIDA EN CONFIGURACIÓN */}
@@ -1690,18 +1959,210 @@ export const VisualOutputBuilderView: React.FC = () => {
               </div>
             </div>
           </div>
+      {/* CONTROLLED VARIANT INHERITANCE & BASE ADOPTION PANEL (Incremento 3) */}
+      {draft.derivationType === 'Variante autorizada' && variantIntegrity && (
+        <div className="bg-indigo-50/60 border border-indigo-200 rounded-md p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="font-bold text-indigo-950 flex items-center gap-2">
+                <GitBranch className="w-4 h-4 text-[#1E4E8C]" />
+                <span>Herencia controlada de variante</span>
+                <span className="font-mono px-2 py-0.5 rounded bg-white border border-indigo-200 text-[11px] text-[#1E4E8C]">
+                  Base: {variantIntegrity.resolvedBase?.code || draft.variantInheritance?.baseOutputCode || draft.baseOutputId} v
+                  {variantIntegrity.resolvedBase?.version || draft.baseOutputVersion || '—'}
+                </span>
+                {draft.previousRevisionVersion && (
+                  <span className="font-mono px-2 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-[10px] text-indigo-950 font-semibold">
+                    Revisión de variante: v{draft.previousRevisionVersion} → v{draft.version}
+                  </span>
+                )}
+                {isRegulatoryVariant ? (
+                  <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[10px] font-bold">
+                    Protección normativa activa
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300 text-[10px] font-semibold">
+                    Salida personalizada (sin bloqueos regulatorios artificiales)
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-700 mt-0.5">
+                Componentes heredados por referencia: <strong>{variantIntegrity.inheritedComponentCount}</strong> · Personalizados en variante:{' '}
+                <strong>{variantIntegrity.customizedComponentCount}</strong> · Campos heredados:{' '}
+                <strong>{variantIntegrity.inheritedFieldCount}</strong> · Modificados:{' '}
+                <strong>{variantIntegrity.modifiedFieldCount}</strong> · Agregados:{' '}
+                <strong>{variantIntegrity.addedFieldCount}</strong>. Los cambios en esta variante no alteran la base ni sus consumidores.
+              </p>
+            </div>
+
+            {variantIntegrity.newerPublishedBase && !isImmutable && (
+              <button
+                type="button"
+                onClick={() => setShowVariantBaseCompare((v) => !v)}
+                className="px-3 py-1.5 rounded bg-[#1E4E8C] text-white text-[11px] font-semibold hover:bg-[#163A69] cursor-pointer shrink-0"
+              >
+                {showVariantBaseCompare
+                  ? 'Ocultar comparación de nueva base'
+                  : `Evaluar nueva base publicada (v${variantIntegrity.newerPublishedBase.version})`}
+              </button>
+            )}
+          </div>
+
+          {liveVariantSpec && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+              {liveVariantSpec.inheritedComponents.map((comp) => (
+                <div
+                  key={comp.component}
+                  className={`p-2 rounded border text-[10px] ${
+                    comp.mode === 'Heredado por referencia'
+                      ? 'bg-white border-emerald-200 text-emerald-950'
+                      : 'bg-amber-50/70 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="font-bold truncate">{comp.component}</div>
+                  <div className="mt-0.5">{comp.mode}</div>
+                  {comp.overriddenKeys.length > 0 && (
+                    <div className="font-mono text-[9px] text-slate-600 truncate mt-0.5">
+                      Dif: {comp.overriddenKeys.slice(0, 2).join(', ')}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {variantIntegrity.issues.length > 0 && (
+            <div className="space-y-1">
+              {variantIntegrity.issues.map((issue, idx) => (
+                <div
+                  key={idx}
+                  className={`px-2.5 py-1.5 rounded border text-[11px] flex items-center gap-2 ${
+                    issue.severity === 'Bloqueante'
+                      ? 'bg-rose-50 border-rose-300 text-rose-900 font-semibold'
+                      : 'bg-amber-50 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{issue.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {showVariantBaseCompare && variantBaseCompatibility && variantIntegrity.newerPublishedBase && (
+            <div className="p-3 rounded bg-white border border-indigo-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-slate-900">
+                  Comparación controlada de nueva base: v{variantBaseCompatibility.currentBaseVersion} → v
+                  {variantBaseCompatibility.candidateBaseVersion}
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                    variantBaseCompatibility.compatible
+                      ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                      : 'bg-rose-50 text-rose-900 border-rose-300'
+                  }`}
+                >
+                  {variantBaseCompatibility.compatible ? 'Compatible para adopción explícita' : 'Incompatible'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-700">{variantBaseCompatibility.summary}</p>
+              {variantBaseCompatibility.changes.length > 0 && (
+                <ul className="list-disc list-inside text-[11px] space-y-0.5 text-slate-700">
+                  {variantBaseCompatibility.changes.map((ch) => (
+                    <li key={ch.id}>
+                      <strong>
+                        [{ch.category}] {ch.target}:
+                      </strong>{' '}
+                      {ch.basePreviousValue} → {ch.baseNewValue} ({ch.detail})
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowVariantBaseCompare(false)}
+                  className="px-3 py-1 rounded border border-slate-300 text-slate-700 font-semibold cursor-pointer"
+                >
+                  Mantener base v{variantBaseCompatibility.currentBaseVersion}
+                </button>
+                <button
+                  type="button"
+                  disabled={!variantBaseCompatibility.compatible}
+                  onClick={() => {
+                    const ok = adoptNewBaseInVariant(
+                      draft.id,
+                      variantIntegrity.newerPublishedBase!.id
+                    );
+                    if (ok) setShowVariantBaseCompare(false);
+                  }}
+                  className="px-3.5 py-1 rounded bg-[#1E4E8C] text-white font-semibold hover:bg-[#163A69] disabled:bg-slate-300 cursor-pointer"
+                >
+                  Confirmar adopción de base v{variantBaseCompatibility.candidateBaseVersion}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* STEP 1: DATOS GENERALES */}
       {builderStep === 1 && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-7 bg-white border border-slate-200 rounded-md p-5 space-y-4">
-            <div className="border-b border-slate-200 pb-3">
-              <h2 className="text-base font-bold text-slate-900">
-                Paso 1. Datos generales de la salida
-              </h2>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Defina la identificación funcional de la salida, su código técnico, la entidad supervisora y el tipo de archivo que utilizará.
-              </p>
+            <div className="border-b border-slate-200 pb-3 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Paso 1. Datos generales de la salida
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Defina la identificación funcional de la salida, su código técnico, la entidad supervisora y el tipo de archivo que utilizará.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBuilderSimilarity((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-[11px] font-semibold cursor-pointer shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {showBuilderSimilarity ? 'Ocultar similares' : 'Consultar salidas similares'}
+              </button>
             </div>
+
+            {showBuilderSimilarity && builderSimilarityReport && (
+              <SimilarOutputsRecommendationPanel
+                compact
+                maxVisible={3}
+                title="Salidas existentes similares a esta configuración"
+                report={builderSimilarityReport}
+                onUseExisting={(out) => openOutputInBuilder(out.id, 1)}
+                onAssociateByReference={(out) => openAssociationForOutput(out.id)}
+                onDeriveVariant={(out) => {
+                  const created = deriveVariantFromOutput(
+                    out.id,
+                    `${out.code}-VAR`,
+                    `${out.name} (Variante)`
+                  );
+                  if (created) openOutputInBuilder(created.id, 1);
+                }}
+                onCreateRevision={(out) => {
+                  const rev = createNewRevisionFromOutput(
+                    out.id,
+                    `Revisión iniciada desde análisis de similitud con ${draft.code}.`
+                  );
+                  if (rev) openOutputInBuilder(rev.id, 1);
+                }}
+                onDuplicateIndependent={(out) => {
+                  const copy = duplicateOutputIndependently(
+                    out.id,
+                    `${out.code}-COPIA`,
+                    `${out.name} (Copia)`
+                  );
+                  if (copy) openOutputInBuilder(copy.id, 1);
+                }}
+              />
+            )}
 
             {/* Confirmation prompt if user selected a new OutputType */}
             {pendingOutputTypeId && (
@@ -2835,30 +3296,38 @@ export const VisualOutputBuilderView: React.FC = () => {
                             <input
                               type="text"
                               aria-label={`Nombre técnico campo ${f.order}`}
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(f)}
                               value={f.technicalName}
                               onChange={(e) =>
                                 handleUpdateField(f.id, { technicalName: e.target.value })
                               }
                               onClick={(e) => e.stopPropagation()}
-                              className="w-full font-mono font-bold text-slate-900 bg-transparent border-b border-transparent focus:border-[#1E4E8C] focus:bg-white px-1 py-0.5 rounded"
+                              className="w-full font-mono font-bold text-slate-900 bg-transparent border-b border-transparent focus:border-[#1E4E8C] focus:bg-white px-1 py-0.5 rounded disabled:text-slate-600"
                             />
-                            <div className="text-[11px] text-slate-500 px-1 truncate max-w-[180px]">
-                              {f.label}
+                            <div className="text-[11px] text-slate-500 px-1 truncate max-w-[180px] flex items-center gap-1">
+                              <span>{f.label}</span>
+                              {isFieldNormativeLocked(f) && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[9px] font-bold shrink-0"
+                                  title="Propiedad normativa protegida: no modificable directamente en variante"
+                                >
+                                  Protegido
+                                </span>
+                              )}
                             </div>
                           </td>
 
                           <td className="py-2 px-2">
                             <select
                               aria-label={`Tipo de dato campo ${f.order}`}
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(f)}
                               value={f.dataType}
                               onChange={(e) => {
                                 const nextType = e.target.value as StructureField['dataType'];
                                 handleUpdateField(f.id, { dataType: nextType });
                               }}
                               onClick={(e) => e.stopPropagation()}
-                              className="border border-slate-200 rounded px-1.5 py-1 bg-white text-[11px] text-slate-800"
+                              className="border border-slate-200 rounded px-1.5 py-1 bg-white text-[11px] text-slate-800 disabled:bg-slate-100"
                             >
                               <option value="Texto">Texto</option>
                               <option value="Entero">Entero</option>
@@ -2874,7 +3343,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                               <input
                                 type="number"
                                 aria-label={`Longitud campo ${f.order}`}
-                                disabled={isImmutable}
+                                disabled={isImmutable || isFieldNormativeLocked(f)}
                                 value={f.length}
                                 onChange={(e) =>
                                   handleUpdateField(f.id, {
@@ -2882,7 +3351,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                                   })
                                 }
                                 onClick={(e) => e.stopPropagation()}
-                                className={`w-14 border rounded px-1.5 py-1 font-mono text-xs tabular-nums ${
+                                className={`w-14 border rounded px-1.5 py-1 font-mono text-xs tabular-nums disabled:bg-slate-100 ${
                                   f.length <= 0
                                     ? 'border-rose-500 bg-rose-50 text-rose-900 font-bold'
                                     : 'border-slate-200 bg-white text-slate-900'
@@ -2898,7 +3367,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                             <input
                               type="checkbox"
                               aria-label={`Obligatorio campo ${f.order}`}
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(f)}
                               checked={f.required}
                               onChange={(e) =>
                                 handleUpdateField(f.id, { required: e.target.checked })
@@ -2961,10 +3430,18 @@ export const VisualOutputBuilderView: React.FC = () => {
                               </button>
                               <button
                                 type="button"
-                                disabled={isImmutable || draft.fields.length <= 1}
+                                disabled={
+                                  isImmutable ||
+                                  draft.fields.length <= 1 ||
+                                  isFieldNormativeLocked(f)
+                                }
                                 onClick={() => handleDeleteField(f.id)}
                                 className="p-1 rounded hover:bg-rose-100 text-rose-700 disabled:opacity-30 cursor-pointer"
-                                title="Eliminar campo"
+                                title={
+                                  isFieldNormativeLocked(f)
+                                    ? 'Bloqueado: campo normativo protegido en variante regulatoria'
+                                    : 'Eliminar campo'
+                                }
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -2996,6 +3473,26 @@ export const VisualOutputBuilderView: React.FC = () => {
                     </span>
                   </div>
 
+                  {(isFieldNormativeLocked(selectedField) || normativeLockWarning) && (
+                    <div className="p-2.5 rounded bg-amber-50 border border-amber-300 text-[11px] text-amber-950 space-y-1.5">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5 text-amber-800 shrink-0" />
+                        <span>Propiedad normativa protegida en variante regulatoria</span>
+                      </div>
+                      <p>
+                        {normativeLockWarning ||
+                          `El campo "${selectedField.technicalName}" tiene clase "Normativa protegida". Sus atributos estructurales (nombre técnico, tipo, longitud, precisión, máscara y obligatoriedad) están bloqueados en variantes; solo puede ajustar etiqueta funcional, valor por defecto o mapeo de origen en Paso 3.`}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleGoToBaseNormativeRevision}
+                        className="px-2.5 py-1 rounded bg-amber-900 text-white text-[11px] font-semibold hover:bg-amber-950 cursor-pointer"
+                      >
+                        Ir a procedimiento de revisión normativa de la base
+                      </button>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                       <div>
                         <label className="block font-semibold text-slate-700 mb-1">
@@ -3007,14 +3504,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                         </label>
                         <input
                           type="text"
-                          disabled={isImmutable}
+                          disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                           value={selectedField.technicalName}
                           onChange={(e) =>
                             handleUpdateField(selectedField.id, {
                               technicalName: e.target.value,
                             })
                           }
-                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono"
+                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono disabled:bg-slate-100"
                         />
                       </div>
 
@@ -3044,14 +3541,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                           />
                         </label>
                         <select
-                          disabled={isImmutable}
+                          disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                           value={selectedField.dataType}
                           onChange={(e) =>
                             handleUpdateField(selectedField.id, {
                               dataType: e.target.value as StructureField['dataType'],
                             })
                           }
-                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white"
+                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
                         >
                           <option value="Texto">Texto</option>
                           <option value="Entero">Entero</option>
@@ -3073,25 +3570,25 @@ export const VisualOutputBuilderView: React.FC = () => {
                         <div className="flex gap-1.5">
                           <input
                             type="number"
-                            disabled={isImmutable}
+                            disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                             value={selectedField.length}
                             onChange={(e) =>
                               handleUpdateField(selectedField.id, {
                                 length: Number(e.target.value),
                               })
                             }
-                            className="w-full border border-slate-300 rounded px-2 py-1.5 font-mono"
+                            className="w-full border border-slate-300 rounded px-2 py-1.5 font-mono disabled:bg-slate-100"
                           />
                           <select
                             aria-label="Unidad de longitud del campo"
-                            disabled={isImmutable}
+                            disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                             value={selectedField.lengthUnit}
                             onChange={(e) =>
                               handleUpdateField(selectedField.id, {
                                 lengthUnit: e.target.value as 'Caracteres' | 'Bytes',
                               })
                             }
-                            className="border border-slate-300 rounded px-1.5 py-1.5 bg-white text-[11px]"
+                            className="border border-slate-300 rounded px-1.5 py-1.5 bg-white text-[11px] disabled:bg-slate-100"
                           >
                             <option value="Caracteres">Car.</option>
                             <option value="Bytes">Bytes</option>
@@ -3111,14 +3608,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                             </label>
                             <input
                               type="number"
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                               value={selectedField.precision ?? selectedField.length}
                               onChange={(e) =>
                                 handleUpdateField(selectedField.id, {
                                   precision: Number(e.target.value),
                                 })
                               }
-                              className="w-full border border-slate-300 rounded px-2 py-1.5 font-mono"
+                              className="w-full border border-slate-300 rounded px-2 py-1.5 font-mono disabled:bg-slate-100"
                             />
                           </div>
                           <div>
@@ -3131,14 +3628,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                             </label>
                             <input
                               type="number"
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                               value={selectedField.scale ?? 2}
                               onChange={(e) =>
                                 handleUpdateField(selectedField.id, {
                                   scale: Number(e.target.value),
                                 })
                               }
-                              className="w-full border border-slate-300 rounded px-2 py-1.5 font-mono"
+                              className="w-full border border-slate-300 rounded px-2 py-1.5 font-mono disabled:bg-slate-100"
                             />
                           </div>
                         </>
@@ -3155,14 +3652,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                         </label>
                         {selectedField.dataType === 'Fecha' ? (
                           <select
-                            disabled={isImmutable}
+                            disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                             value={selectedField.formatMask || 'yyyy-MM-dd'}
                             onChange={(e) =>
                               handleUpdateField(selectedField.id, {
                                 formatMask: e.target.value,
                               })
                             }
-                            className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono bg-white"
+                            className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono bg-white disabled:bg-slate-100"
                           >
                             <option value="dd-MM-yyyy">dd-MM-yyyy (Ej: 30-11-2026)</option>
                             <option value="yyyy-MM-dd">yyyy-MM-dd (Ej: 2026-11-30)</option>
@@ -3173,7 +3670,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                         ) : (
                           <input
                             type="text"
-                            disabled={isImmutable}
+                            disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                             placeholder="Ej. 0.00 o Texto estándar"
                             value={selectedField.formatMask || ''}
                             onChange={(e) =>
@@ -3181,7 +3678,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                                 formatMask: e.target.value,
                               })
                             }
-                            className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono"
+                            className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono disabled:bg-slate-100"
                           />
                         )}
                       </div>
@@ -3213,14 +3710,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                           Alineación (Relleno)
                         </label>
                         <select
-                          disabled={isImmutable}
+                          disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                           value={selectedField.alignment}
                           onChange={(e) =>
                             handleUpdateField(selectedField.id, {
                               alignment: e.target.value as 'Izquierda' | 'Derecha',
                             })
                           }
-                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white"
+                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
                         >
                           <option value="Izquierda">Izquierda (rellena a la derecha)</option>
                           <option value="Derecha">Derecha (rellena a la izquierda)</option>
@@ -3236,14 +3733,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                           />
                         </label>
                         <select
-                          disabled={isImmutable}
+                          disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                           value={selectedField.paddingChar}
                           onChange={(e) =>
                             handleUpdateField(selectedField.id, {
                               paddingChar: e.target.value as ' ' | '0' | 'Ninguno',
                             })
                           }
-                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white"
+                          className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
                         >
                           <option value="Ninguno">Sin relleno</option>
                           <option value=" ">Espacios (&apos; &apos;)</option>
@@ -3259,14 +3756,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                             </label>
                             <input
                               type="number"
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                               value={selectedField.startPosition || 1}
                               onChange={(e) =>
                                 handleUpdateField(selectedField.id, {
                                   startPosition: Number(e.target.value) || 1,
                                 })
                               }
-                              className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono"
+                              className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono disabled:bg-slate-100"
                             />
                           </div>
                           <div>
@@ -3294,14 +3791,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                               Tipo de nodo XML
                             </label>
                             <select
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                               value={selectedField.xmlNodeKind || 'Elemento'}
                               onChange={(e) =>
                                 handleUpdateField(selectedField.id, {
                                   xmlNodeKind: e.target.value as 'Elemento' | 'Atributo',
                                 })
                               }
-                              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white"
+                              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
                             >
                               <option value="Elemento">Elemento hijo (&lt;campo&gt;)</option>
                               <option value="Atributo">Atributo en &lt;Registro&gt; (@campo)</option>
@@ -3312,14 +3809,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                               Sección / Nivel jerárquico
                             </label>
                             <select
-                              disabled={isImmutable}
+                              disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                               value={selectedField.recordSection}
                               onChange={(e) =>
                                 handleUpdateField(selectedField.id, {
                                   recordSection: e.target.value as StructureField['recordSection'],
                                 })
                               }
-                              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white"
+                              className="w-full border border-slate-300 rounded px-2.5 py-1.5 bg-white disabled:bg-slate-100"
                             >
                               <option value="Detalle">Detalle (&lt;DetalleRegistros&gt;)</option>
                               <option value="Cabecera">Cabecera (&lt;Encabezado&gt;)</option>
@@ -3333,7 +3830,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                         <label className="inline-flex items-center gap-2 cursor-pointer font-semibold text-slate-800">
                           <input
                             type="checkbox"
-                            disabled={isImmutable}
+                            disabled={isImmutable || isFieldNormativeLocked(selectedField)}
                             checked={selectedField.required}
                             onChange={(e) =>
                               handleUpdateField(selectedField.id, {
@@ -3562,7 +4059,9 @@ export const VisualOutputBuilderView: React.FC = () => {
               </div>
 
               <div className="space-y-3">
-                {draft.validationRules.map((rule) => (
+                {draft.validationRules.map((rule) => {
+                  const ruleLocked = isRuleNormativeLocked(rule);
+                  return (
                   <div
                     key={rule.id}
                     className="p-3.5 rounded border border-slate-200 bg-slate-50/70 space-y-2 text-xs"
@@ -3572,21 +4071,33 @@ export const VisualOutputBuilderView: React.FC = () => {
                         <input
                           type="checkbox"
                           aria-label={`Activar regla ${rule.code}`}
-                          disabled={isImmutable}
+                          disabled={isImmutable || ruleLocked}
                           checked={rule.enabled}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            if (ruleLocked) {
+                              notify(
+                                'error',
+                                `Regla normativa protegida "${rule.code}" no puede deshabilitarse en una variante regulatoria.`
+                              );
+                              return;
+                            }
                             updateDraft((p) => ({
                               ...p,
                               validationRules: p.validationRules.map((r) =>
                                 r.id === rule.id ? { ...r, enabled: e.target.checked } : r
                               ),
-                            }))
-                          }
+                            }));
+                          }}
                         />
                         <span className="font-mono font-bold text-[#1E4E8C]">{rule.code}</span>
+                        {ruleLocked && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[10px] font-bold">
+                            Normativa protegida
+                          </span>
+                        )}
                         <input
                           type="text"
-                          disabled={isImmutable}
+                          disabled={isImmutable || ruleLocked}
                           value={rule.name}
                           onChange={(e) =>
                             updateDraft((p) => ({
@@ -3602,7 +4113,7 @@ export const VisualOutputBuilderView: React.FC = () => {
 
                       <div className="flex items-center gap-2">
                         <select
-                          disabled={isImmutable}
+                          disabled={isImmutable || ruleLocked}
                           value={rule.severity}
                           onChange={(e) =>
                             updateDraft((p) => ({
@@ -3617,13 +4128,13 @@ export const VisualOutputBuilderView: React.FC = () => {
                               ),
                             }))
                           }
-                          className="border border-slate-300 rounded px-2 py-0.5 text-[11px] font-semibold bg-white"
+                          className="border border-slate-300 rounded px-2 py-0.5 text-[11px] font-semibold bg-white disabled:bg-slate-100"
                         >
                           <option value="Bloqueante">Bloqueante</option>
                           <option value="Advertencia">Advertencia</option>
                         </select>
 
-                        {!isImmutable && draft.validationRules.length > 1 && (
+                        {!isImmutable && !ruleLocked && draft.validationRules.length > 1 && (
                           <button
                             type="button"
                             onClick={() =>
@@ -3650,7 +4161,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                         </label>
                         <input
                           type="text"
-                          disabled={isImmutable}
+                          disabled={isImmutable || ruleLocked}
                           value={rule.conditionExpression}
                           onChange={(e) =>
                             updateDraft((p) => ({
@@ -3662,7 +4173,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                               ),
                             }))
                           }
-                          className="w-full border border-slate-300 rounded px-2 py-1 font-mono text-[11px] bg-white mt-0.5"
+                          className="w-full border border-slate-300 rounded px-2 py-1 font-mono text-[11px] bg-white mt-0.5 disabled:bg-slate-100"
                         />
                       </div>
                       <div>
@@ -3687,9 +4198,61 @@ export const VisualOutputBuilderView: React.FC = () => {
                         />
                       </div>
                     </div>
+                    {(rule.evidenceSourceRef || rule.sourceDocId || rule.documentLocation) && (
+                      <div className="pt-1.5 border-t border-slate-200/80 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                        {rule.evidenceState && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-semibold text-[10px] ${
+                              rule.evidenceState === 'Sustento explícito'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : rule.evidenceState === 'Fuentes en conflicto'
+                                ? 'bg-rose-100 text-rose-900'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {rule.evidenceState}
+                          </span>
+                        )}
+                        {rule.sourceDocId && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-[#1E4E8C] border border-blue-200">
+                            Doc: {rule.sourceDocId}
+                          </span>
+                        )}
+                        {rule.documentLocation && (
+                          <span className="font-mono text-[10px] text-slate-700">
+                            Ubicación: {rule.documentLocation}
+                          </span>
+                        )}
+                        {rule.evidenceSourceRef && (
+                          <span className="text-[11px] text-slate-600">
+                            {rule.evidenceSourceRef}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
+
+              {draft.sourceDocIds && draft.sourceDocIds.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 text-[11px] text-slate-600 flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-slate-800">
+                    Documentos normativos vinculados ({draft.sourceDocIds.length}):
+                  </span>
+                  {draft.sourceDocIds.map((docId) => {
+                    const doc = normativeSources.find((d) => d.id === docId);
+                    return (
+                      <span
+                        key={docId}
+                        className="font-mono px-2 py-0.5 rounded bg-blue-50 text-[#1E4E8C] border border-blue-200"
+                      >
+                        {doc ? `${doc.id} · ${doc.title}` : docId}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
@@ -3798,7 +4361,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                 Separación de reglas de datos del formato (DAQUE)
               </div>
               <p>
-                Las reglas de negocio propias de cada formato regulatorio (por ejemplo, si un formato específico rechaza saldos en cero en el perfil <strong>{activeDaqueProfile?.code}</strong>) se administran en el perfil DAQUE de cada asociación y <strong>no contaminan la estructura de esta salida</strong>, permitiendo reutilizarla en múltiples formatos.
+                Las reglas de negocio propias de cada formato regulatorio (por ejemplo, si un formato específico rechaza saldos en cero en el perfil <strong>{activeDaqueProfile?.code || 'DAQUE del formato asociado'}</strong>) se administran en el perfil DAQUE de cada asociación y <strong>no contaminan la estructura de esta salida</strong>, permitiendo reutilizarla en múltiples formatos o ejecutarla como salida personalizada independiente.
               </p>
             </div>
           </div>
@@ -4173,6 +4736,90 @@ export const VisualOutputBuilderView: React.FC = () => {
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Condiciones declarativas de entrega (Firma, cifrado, canal y restricciones) */}
+              <div className="mt-4 pt-3 border-t border-slate-200 space-y-2.5 text-xs">
+                <div className="font-bold text-slate-900">
+                  Condiciones declarativas de entrega, firma y cifrado
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                      Canal de transmisión predeterminado
+                    </label>
+                    <select
+                      aria-label="Canal de transmisión predeterminado"
+                      disabled={isImmutable}
+                      value={draft.defaultDeliveryChannelId}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          defaultDeliveryChannelId: e.target.value,
+                        }))
+                      }
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+                    >
+                      {deliveryChannels.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          {ch.name} ({ch.protocol})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                      Firma digital / servicio asociado
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Firma digital o servicio asociado"
+                      disabled={isImmutable}
+                      value={draft.signatureServiceRef}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          signatureServiceRef: e.target.value,
+                        }))
+                      }
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                      Política de cifrado
+                    </label>
+                    <select
+                      aria-label="Política de cifrado"
+                      disabled={isImmutable}
+                      value={draft.encryptionPolicy}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          encryptionPolicy: e.target
+                            .value as ConfiguredOutput['encryptionPolicy'],
+                        }))
+                      }
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+                    >
+                      <option value="Sin cifrado adicional (TLS canal)">
+                        Sin cifrado adicional (TLS canal)
+                      </option>
+                      <option value="PGP / KMS institucional">
+                        PGP / KMS institucional
+                      </option>
+                      <option value="Firma XAdES / CMS">Firma XAdES / CMS</option>
+                    </select>
+                  </div>
+                </div>
+                {draft.deliveryConditionsNote && (
+                  <div className="p-2.5 rounded bg-blue-50/50 border border-blue-200 text-[11px] text-slate-700">
+                    <strong className="text-[#0F1F38]">
+                      Condiciones y restricciones extraídas del anexo:{' '}
+                    </strong>
+                    {draft.deliveryConditionsNote}
+                  </div>
+                )}
               </div>
           </div>
         </div>
@@ -4750,14 +5397,14 @@ export const VisualOutputBuilderView: React.FC = () => {
                 )}
                 <div
                   className={`p-2 rounded border text-center ${
-                    linkedAssociations.some((a) => a.status === 'Activa')
+                    directAssociations.some((a) => a.status === 'Activa')
                       ? 'bg-emerald-50 text-emerald-950 border-emerald-300 font-bold'
                       : 'bg-white text-slate-600 border-slate-200'
                   }`}
                 >
                   <div>5. Asociada</div>
                   <div className="text-[9px] text-slate-500 mt-0.5">
-                    {linkedAssociations.length} formato(s)
+                    {directAssociations.length} directa(s)
                   </div>
                 </div>
               </div>
@@ -4960,15 +5607,15 @@ export const VisualOutputBuilderView: React.FC = () => {
           <div className="lg:col-span-5 space-y-4">
             <div className="bg-white border border-slate-200 rounded-md p-4 space-y-3 text-xs">
               <h3 className="text-sm font-bold text-slate-900">
-                Formatos regulatorios que utilizan esta salida ({linkedAssociations.length})
+                Formatos regulatorios asociados directamente a esta salida ({directAssociations.length})
               </h3>
-              {linkedAssociations.length === 0 ? (
+              {directAssociations.length === 0 ? (
                 <p className="text-slate-500">
-                  Esta salida aún no está asociada a ningún formato regulatorio. Use el botón &quot;Asociar a un formato regulatorio&quot; para vincularla en la pantalla D.
+                  Esta salida aún no tiene asociaciones directas a ningún formato regulatorio. Use el botón &quot;Asociar a un formato regulatorio&quot; para vincularla en la pantalla D.
                 </p>
               ) : (
                 <div className="space-y-2">
-                  {linkedAssociations.map((a) => {
+                  {directAssociations.map((a) => {
                     const fmt = regulatoryFormats.find((f) => f.id === a.formatId);
                     return (
                       <div
@@ -4990,6 +5637,15 @@ export const VisualOutputBuilderView: React.FC = () => {
                       </div>
                     );
                   })}
+                </div>
+              )}
+              {draft.derivationType === 'Variante autorizada' && baseAssociations.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 text-[11px] text-slate-500">
+                  Nota informativa: la salida base{' '}
+                  <strong className="font-mono text-slate-700">
+                    {inheritedBaseOutput?.code || draft.variantInheritance?.baseOutputCode}
+                  </strong>{' '}
+                  cuenta con {baseAssociations.length} asociación(es) independiente(s) que no aplican a esta variante.
                 </div>
               )}
             </div>
@@ -5194,17 +5850,48 @@ export const VisualOutputBuilderView: React.FC = () => {
           aria-modal="true"
           aria-label="Importar anexo normativo con TOTALiA"
         >
-          <div className="max-w-4xl w-full max-h-[90vh] overflow-y-auto rounded-lg shadow-2xl">
+          <div className="max-w-5xl w-full max-h-[90vh] overflow-y-auto rounded-lg shadow-2xl">
             <NormativeAnnexImportPanel
               outputTypes={outputTypes}
               regulatoryFormats={regulatoryFormats}
               existingCodes={configuredOutputs.map((o) => o.code)}
-              responsibleUser="Arquitecto Normativo"
+              responsibleUser={activeUserRole}
               defaultContractId={draft.dataContractId}
               defaultChannelId={draft.defaultDeliveryChannelId}
               fallbackJurisdiction={draft.jurisdiction}
               fallbackRegulator={draft.regulator}
+              receivingOrganisms={receivingOrganisms}
+              configuredOutputs={configuredOutputs}
+              associations={associations}
+              deliveryChannels={deliveryChannels}
+              defaultScenario={isImmutable ? 'update' : 'auto'}
+              targetExistingOutputId={draft.id}
               onApplyInterpretation={handleApplyAnnexToDraft}
+              onConfirmScenarioANewNorm={handleConfirmAnnexScenarioA}
+              onConfirmScenarioBUpdateRevision={handleConfirmAnnexScenarioB}
+              onReuseExistingOutput={(out, action, doc) => {
+                if (doc) registerNormativeSourceDoc(doc);
+                setShowAnnexImportModal(false);
+                if (action === 'use_existing') {
+                  openOutputInBuilder(out.id, 1);
+                } else if (action === 'associate_by_reference') {
+                  openAssociationForOutput(out.id);
+                } else if (action === 'derive_variant') {
+                  const created = deriveVariantFromOutput(
+                    out.id,
+                    `${out.code}-VAR`,
+                    `${out.name} (Variante desde anexo)`
+                  );
+                  if (created) openOutputInBuilder(created.id, 1);
+                } else {
+                  const copy = duplicateOutputIndependently(
+                    out.id,
+                    `${out.code}-COPIA`,
+                    `${out.name} (Copia independiente)`
+                  );
+                  if (copy) openOutputInBuilder(copy.id, 1);
+                }
+              }}
               onClose={() => setShowAnnexImportModal(false)}
             />
           </div>
