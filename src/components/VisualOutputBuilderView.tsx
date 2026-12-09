@@ -1574,34 +1574,55 @@ export const VisualOutputBuilderView: React.FC = () => {
       )}
 
       {/* 7-Step Horizontal Stepper */}
-      <div className="bg-white border border-slate-200 rounded-md p-2.5 overflow-x-auto">
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 min-w-[680px]">
+      <div className="bg-white border border-slate-200/90 rounded-xl p-3.5 shadow-xs overflow-x-auto">
+        <div className="flex items-center justify-between gap-3 mb-2.5 px-0.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-[#0F1F38]">
+              Progreso del Asistente Guiado
+            </span>
+            <span className="px-2 py-0.5 rounded bg-blue-50 text-[#1E4E8C] border border-blue-200 text-[10px] font-mono font-bold">
+              Paso {builderStep} de 7 ({Math.round((builderStep / 7) * 100)}%)
+            </span>
+          </div>
+          <div className="w-36 sm:w-48 h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/70">
+            <div
+              className="h-full bg-gradient-to-r from-[#0F1F38] to-[#1E4E8C] transition-all duration-300 ease-out rounded-full"
+              style={{ width: `${Math.round((builderStep / 7) * 100)}%` }}
+            />
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 min-w-[680px]">
           {WIZARD_STEPS.map((s) => {
             const isActive = builderStep === s.step;
+            const isCompleted = s.step < builderStep;
             const stepIssues = configDiagnostics.filter((d) => d.step === s.step);
             return (
               <button
                 key={s.step}
                 type="button"
                 onClick={() => setBuilderStep(s.step)}
-                className={`p-2 rounded text-left border transition-all cursor-pointer ${
+                className={`p-2.5 rounded-lg text-left border transition-all duration-200 cursor-pointer relative overflow-hidden ${
                   isActive
-                    ? 'bg-[#0F1F38] text-white border-[#0F1F38] shadow-xs'
+                    ? 'bg-gradient-to-br from-[#0F1F38] to-[#173562] text-white border-[#0F1F38] shadow-sm -translate-y-0.5'
                     : stepIssues.length > 0
-                    ? 'bg-rose-50/70 text-rose-950 border-rose-300 hover:bg-rose-100/70'
-                    : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-rose-50/70 text-rose-950 border-rose-300 hover:bg-rose-100/70 hover:-translate-y-0.5'
+                    : isCompleted
+                    ? 'bg-blue-50/40 text-slate-800 border-blue-200/80 hover:bg-blue-50/80 hover:border-blue-300'
+                    : 'bg-slate-50/80 text-slate-800 border-slate-200 hover:bg-slate-100 hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-[11px] font-bold leading-tight">{s.title}</span>
-                  {stepIssues.length > 0 && (
+                  {stepIssues.length > 0 ? (
                     <span
                       title={`${stepIssues.length} hallazgo(s) pendiente(s) en este paso`}
                       className="px-1.5 py-0.2 rounded text-[10px] font-mono font-bold bg-rose-600 text-white"
                     >
                       {stepIssues.length}
                     </span>
-                  )}
+                  ) : isCompleted ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#1E4E8C] shrink-0" />
+                  ) : null}
                 </div>
                 <div
                   className={`text-[10px] truncate mt-0.5 ${
@@ -1617,7 +1638,7 @@ export const VisualOutputBuilderView: React.FC = () => {
       </div>
 
       {/* Marco de Coherencia Operativa: Destino Regulatorio, Estructura de Salida y Origen de Datos */}
-      <div className="bg-white border border-slate-200 rounded-lg p-3.5 shadow-xs mb-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs mb-4">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
               <div className="flex items-center gap-2">
                 <div className="w-6 h-6 rounded bg-[#1E4E8C] text-white flex items-center justify-center text-xs font-bold shrink-0">
@@ -1639,7 +1660,7 @@ export const VisualOutputBuilderView: React.FC = () => {
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2.5 text-xs">
               {/* 1. DESTINO REGULATORIO */}
-              <div className="p-2.5 rounded bg-blue-50/70 border border-blue-200">
+              <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-blue-900 flex items-center justify-between">
                   <span className="flex items-center gap-1">
                     <Send className="w-3 h-3 text-[#1E4E8C]" />
@@ -1683,7 +1704,7 @@ export const VisualOutputBuilderView: React.FC = () => {
               </div>
 
               {/* 2. ESTRUCTURA DE SALIDA EN CONFIGURACIÓN */}
-              <div className="p-2.5 rounded bg-amber-50/70 border border-amber-200">
+              <div className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-amber-900 flex items-center justify-between">
                   <span className="flex items-center gap-1">
                     <FileCode2 className="w-3 h-3 text-amber-700" />
@@ -1706,7 +1727,7 @@ export const VisualOutputBuilderView: React.FC = () => {
               </div>
 
               {/* 3. ORIGEN DE INFORMACIÓN */}
-              <div className="p-2.5 rounded bg-emerald-50/70 border border-emerald-200">
+              <div className="p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-900 flex items-center justify-between">
                   <span className="flex items-center gap-1">
                     <Database className="w-3 h-3 text-emerald-700" />
@@ -1743,9 +1764,9 @@ export const VisualOutputBuilderView: React.FC = () => {
           </div>
 
           {/* GUÍA DE PASO Y ASISTENTE CONTEXTUAL TOTALiA® */}
-          <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-xs space-y-3.5">
+          <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
             {/* Fila 1: Estados de avance y capacidades operativas independientes */}
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200">
+            <div className="px-4 py-3 bg-slate-50/70 flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                   Estado de avance:
@@ -1764,7 +1785,7 @@ export const VisualOutputBuilderView: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2 text-[11px]">
                 <span
                   title="Guardado de borrador siempre disponible. Se almacena localmente en su navegador."
-                  className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-medium inline-flex items-center gap-1"
+                  className="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200 font-medium inline-flex items-center gap-1"
                 >
                   <Save className="w-3 h-3 text-slate-500" />
                   Borrador: <strong className="text-slate-900">Permitido (Navegador)</strong>
@@ -1819,29 +1840,29 @@ export const VisualOutputBuilderView: React.FC = () => {
             </div>
 
             {/* Fila 2: Orientación breve vinculada al paso activo */}
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 bg-slate-50/80 p-3 rounded-lg border border-slate-200/80 text-xs">
-              <div>
-                <div className="font-bold text-slate-700 uppercase text-[10px] tracking-wider">
+            <div key={builderStep} className="tr-animate-enter p-4 grid grid-cols-1 md:grid-cols-4 gap-3 bg-white text-xs">
+              <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200/70">
+                <div className="font-bold text-slate-600 uppercase text-[10px] tracking-wider">
                   Qué está configurando
                 </div>
-                <div className="text-slate-900 mt-0.5 leading-snug">
+                <div className="text-slate-900 mt-1 leading-snug font-medium">
                   {currentStepGuidance.whatConfiguring}
                 </div>
               </div>
-              <div>
-                <div className="font-bold text-slate-700 uppercase text-[10px] tracking-wider">
+              <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200/70">
+                <div className="font-bold text-slate-600 uppercase text-[10px] tracking-wider">
                   Qué información necesita
                 </div>
-                <div className="text-slate-900 mt-0.5 leading-snug">
+                <div className="text-slate-900 mt-1 leading-snug">
                   {currentStepGuidance.whatNeeded}
                 </div>
               </div>
-              <div>
-                <div className="font-bold text-slate-700 uppercase text-[10px] tracking-wider">
+              <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200/70">
+                <div className="font-bold text-slate-600 uppercase text-[10px] tracking-wider">
                   Qué falta por completar
                 </div>
                 <div
-                  className={`mt-0.5 leading-snug font-medium ${
+                  className={`mt-1 leading-snug font-medium ${
                     currentStepGuidance.whatMissing.includes('Falta') ||
                     currentStepGuidance.whatMissing.includes('Existen') ||
                     currentStepGuidance.whatMissing.includes('Complete')
@@ -1852,12 +1873,12 @@ export const VisualOutputBuilderView: React.FC = () => {
                   {currentStepGuidance.whatMissing}
                 </div>
               </div>
-              <div className="flex flex-col justify-between">
+              <div className="p-2.5 rounded-lg bg-blue-50/50 border border-blue-200/80 flex flex-col justify-between">
                 <div>
-                  <div className="font-bold text-slate-700 uppercase text-[10px] tracking-wider">
-                    Siguiente acción
+                  <div className="font-bold text-[#1E4E8C] uppercase text-[10px] tracking-wider">
+                    Siguiente acción recomendada
                   </div>
-                  <div className="text-[#1E4E8C] font-bold mt-0.5 leading-snug">
+                  <div className="text-slate-900 font-bold mt-1 leading-snug">
                     {currentStepGuidance.nextAction}
                   </div>
                 </div>
@@ -1865,7 +1886,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setBuilderStep(currentStepGuidance.nextStep)}
-                    className="mt-2 px-2.5 py-1 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    className="mt-2.5 px-3 py-1.5 rounded-lg bg-[#1E4E8C] hover:bg-[#163A69] text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-150 shadow-2xs active:scale-[0.98]"
                   >
                     <span>Avanzar al Paso {currentStepGuidance.nextStep}</span>
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -1874,19 +1895,27 @@ export const VisualOutputBuilderView: React.FC = () => {
               </div>
             </div>
 
-            {/* Fila 3: Barra de Acciones Asistidas de TOTALiA® */}
-            <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded bg-[#0F1F38] flex items-center justify-center shrink-0 shadow-xs p-0.5">
-                  <TotalReportLogo className="w-6 h-6 object-contain" alt="Logo TOTALiA®" />
+            {/* Fila 3: Barra Ejecutiva de Acciones Asistidas de TOTALiA® */}
+            <div className="px-4 py-3 bg-gradient-to-r from-[#0F1F38] via-[#13294B] to-[#173562] text-white flex flex-col xl:flex-row xl:items-center justify-between gap-3 border-t border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-white/10 border border-white/20 flex items-center justify-center shrink-0 shadow-inner p-1">
+                  <TotalReportLogo className="w-full h-full object-contain" alt="Logo TOTALiA®" />
                 </div>
-                <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                  <span>TOTALiA® Contextual</span>
-                  <HelpTooltip
-                    title="Asistencia Contextual TOTALiA®"
-                    description="Analiza especificaciones registradas, contratos de datos y reglas técnicas de la familia de archivo para recomendar ajustes justificados y trazables. Todas las sugerencias se aplican de forma controlada sobre un borrador."
-                  />
-                </span>
+                <div>
+                  <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <span>TOTALiA® Contextual</span>
+                    <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider bg-[#1E4E8C] text-blue-100 border border-blue-400/30">
+                      Copiloto Normativo
+                    </span>
+                    <HelpTooltip
+                      title="Asistencia Contextual TOTALiA®"
+                      description="Analiza especificaciones registradas, contratos de datos y reglas técnicas de la familia de archivo para recomendar ajustes justificados y trazables. Todas las sugerencias se aplican de forma controlada sobre un borrador."
+                    />
+                  </span>
+                  <p className="text-[10px] text-slate-300">
+                    Acciones inteligentes asistidas sobre el paso actual sin modificar versiones publicadas
+                  </p>
+                </div>
               </div>
 
               {/* Botones de Acciones Sugeridas */}
@@ -1895,7 +1924,7 @@ export const VisualOutputBuilderView: React.FC = () => {
                   type="button"
                   disabled={isImmutable}
                   onClick={() => setShowAnnexImportModal(true)}
-                  className="px-2.5 py-1 rounded-md bg-[#0F1F38] text-white hover:bg-[#1E4E8C] disabled:bg-slate-300 font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-colors"
+                  className="px-3 py-1.5 rounded-lg bg-[#1E4E8C] text-white hover:bg-blue-600 border border-blue-400/40 disabled:bg-slate-700 disabled:text-slate-400 disabled:border-slate-600 font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 shadow-xs active:scale-[0.98]"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   <span>Importar anexo normativo</span>
@@ -1904,27 +1933,27 @@ export const VisualOutputBuilderView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => openTotaliaWithAction('siguiente_paso')}
-                  className="px-2.5 py-1 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-900 hover:bg-indigo-100 font-semibold cursor-pointer inline-flex items-center gap-1 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98]"
                 >
-                  <ArrowRight className="w-3.5 h-3.5 text-indigo-700" />
+                  <ArrowRight className="w-3.5 h-3.5 text-blue-300" />
                   <span>Indicar siguiente paso</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => openTotaliaWithAction('revisar_estructura')}
-                  className="px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-blue-900 hover:bg-blue-100 font-semibold cursor-pointer inline-flex items-center gap-1 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98]"
                 >
-                  <Sliders className="w-3.5 h-3.5 text-blue-700" />
+                  <Sliders className="w-3.5 h-3.5 text-sky-300" />
                   <span>Revisar mi estructura</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => openTotaliaWithAction('sugerir_mapeos')}
-                  className="px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 hover:bg-emerald-100 font-semibold cursor-pointer inline-flex items-center gap-1 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98]"
                 >
-                  <Database className="w-3.5 h-3.5 text-emerald-700" />
+                  <Database className="w-3.5 h-3.5 text-emerald-300" />
                   <span>Sugerir correspondencias</span>
                 </button>
 
@@ -1932,9 +1961,9 @@ export const VisualOutputBuilderView: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => openTotaliaWithAction('explicar_error')}
-                    className="px-2.5 py-1 rounded-md bg-rose-100 border border-rose-300 text-rose-950 hover:bg-rose-200 font-bold cursor-pointer inline-flex items-center gap-1"
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white font-bold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 shadow-xs active:scale-[0.98]"
                   >
-                    <AlertCircle className="w-3.5 h-3.5 text-rose-700" />
+                    <AlertCircle className="w-3.5 h-3.5 text-rose-100" />
                     <span>Explicar este error ({configDiagnostics.length})</span>
                   </button>
                 )}
@@ -1942,18 +1971,18 @@ export const VisualOutputBuilderView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => openTotaliaWithAction('ayudame_a_crear')}
-                  className="px-2.5 py-1 rounded-md bg-purple-50 border border-purple-200 text-purple-900 hover:bg-purple-100 font-semibold cursor-pointer inline-flex items-center gap-1 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98]"
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-purple-700" />
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                   <span>Ayúdame a crear esta salida</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => openTotaliaWithAction('evaluar_impacto')}
-                  className="px-2.5 py-1 rounded-md bg-slate-100 border border-slate-200 text-slate-700 hover:bg-slate-200 font-semibold cursor-pointer inline-flex items-center gap-1 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98]"
                 >
-                  <ShieldAlert className="w-3.5 h-3.5 text-slate-600" />
+                  <ShieldAlert className="w-3.5 h-3.5 text-slate-300" />
                   <span>Evaluar impacto</span>
                 </button>
               </div>

@@ -41,12 +41,12 @@ export const TotaliaBrandLockup: React.FC<TotaliaBrandLockupProps> = ({
   logoClassName = 'w-8 h-8 object-contain shrink-0',
 }) => {
   return (
-    <div className="flex items-center gap-2.5 min-w-0">
+    <div className="flex items-center gap-3 min-w-0">
       <div
-        className={`rounded-md p-1 flex items-center justify-center shrink-0 ${
+        className={`rounded-lg p-1.5 flex items-center justify-center shrink-0 transition-transform duration-200 ${
           darkBg
-            ? 'bg-white/10 border border-white/15'
-            : 'bg-slate-100 border border-slate-200'
+            ? 'bg-gradient-to-br from-white/15 to-white/5 border border-white/20 shadow-sm'
+            : 'bg-gradient-to-br from-white to-slate-100 border border-slate-200/90 shadow-xs'
         }`}
       >
         <TotalReportLogo
@@ -56,15 +56,24 @@ export const TotaliaBrandLockup: React.FC<TotaliaBrandLockupProps> = ({
       </div>
       <div className="min-w-0">
         <div
-          className={`text-sm font-bold tracking-tight flex items-center gap-1.5 ${
+          className={`text-sm font-bold tracking-tight flex items-center gap-2 ${
             darkBg ? 'text-white' : 'text-[#0F1F38]'
           }`}
         >
           <span>{title}</span>
+          <span
+            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md tracking-wide ${
+              darkBg
+                ? 'bg-[#1E4E8C] text-blue-100 border border-blue-400/30'
+                : 'bg-blue-50 text-[#1E4E8C] border border-blue-200'
+            }`}
+          >
+            Asistente Inteligente
+          </span>
         </div>
         {subtitle && (
           <p
-            className={`text-[11px] truncate ${
+            className={`text-[11px] truncate mt-0.5 ${
               darkBg ? 'text-slate-300' : 'text-slate-600'
             }`}
           >
@@ -75,3 +84,4 @@ export const TotaliaBrandLockup: React.FC<TotaliaBrandLockupProps> = ({
     </div>
   );
 };
+

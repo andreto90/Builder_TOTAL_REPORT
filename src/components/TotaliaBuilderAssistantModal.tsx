@@ -160,36 +160,36 @@ export const TotaliaBuilderAssistantModal: React.FC<TotaliaBuilderAssistantModal
       role="dialog"
       aria-modal="true"
       aria-labelledby="totalia-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/70 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-sm transition-opacity duration-200"
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden text-slate-900 animate-in fade-in zoom-in-95 duration-150"
+        className="tr-animate-modal bg-white rounded-xl shadow-2xl border border-slate-200/90 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden text-slate-900"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="bg-[#0F1F38] text-white px-5 py-3.5 flex items-center justify-between border-b border-slate-800 shrink-0">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-lg bg-white/10 border border-white/15 flex items-center justify-center p-1 shrink-0">
+        <div className="bg-gradient-to-r from-[#0F1F38] via-[#13294B] to-[#173562] text-white px-5 py-4 flex items-center justify-between border-b border-slate-800/80 shrink-0 relative overflow-hidden">
+          <div className="flex items-center gap-3 relative z-10">
+            <div className="w-10 h-10 rounded-lg bg-white/10 border border-white/20 shadow-inner flex items-center justify-center p-1.5 shrink-0">
               <TotalReportLogo className="w-full h-full object-contain" alt="Logo TOTALiA® · TÓTAL REPORT®" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 id="totalia-modal-title" className="text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
                   Asistencia Contextual TOTALiA®
                 </h2>
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#1E4E8C] text-blue-100">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-[#1E4E8C] text-blue-100 border border-blue-400/30 shadow-xs">
                   Recomendaciones basadas en evidencia
                 </span>
                 {isImmutable && (
-                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 flex items-center gap-1">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 flex items-center gap-1 shadow-xs">
                     <Lock className="w-3 h-3" />
                     Versión protegida
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-slate-300">
-                Salida: <span className="font-mono font-semibold text-white">{draft.code}</span> (v{draft.version}) · Tipo: {selectedOutputType.family} · Periodo: {globalPeriod}
+              <p className="text-[11px] text-slate-300 mt-0.5">
+                Salida: <span className="font-mono font-semibold text-white">{draft.code}</span> (v{draft.version}) · Tipo: <span className="font-semibold text-blue-200">{selectedOutputType.family}</span> · Periodo: <span className="font-mono text-white">{globalPeriod}</span>
               </p>
             </div>
           </div>
@@ -197,37 +197,37 @@ export const TotaliaBuilderAssistantModal: React.FC<TotaliaBuilderAssistantModal
             type="button"
             onClick={onClose}
             aria-label="Cerrar asistente TOTALiA®"
-            className="text-slate-400 hover:text-white p-1 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+            className="text-slate-300 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-all duration-150 cursor-pointer relative z-10"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Action Tabs Bar */}
-        <div className="bg-slate-100 border-b border-slate-200 px-4 py-2 flex items-center gap-1.5 overflow-x-auto text-xs shrink-0">
+        <div className="bg-slate-100/90 border-b border-slate-200 px-4 py-2.5 flex items-center gap-1.5 overflow-x-auto text-xs shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('siguiente_paso')}
-            className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
               activeTab === 'siguiente_paso'
-                ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
             }`}
           >
-            <ArrowRight className="w-3.5 h-3.5 text-indigo-600" />
+            <ArrowRight className={`w-3.5 h-3.5 ${activeTab === 'siguiente_paso' ? 'text-blue-300' : 'text-indigo-600'}`} />
             <span>Indicar siguiente paso</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('revisar_estructura')}
-            className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
               activeTab === 'revisar_estructura'
-                ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
             }`}
           >
-            <Sliders className="w-3.5 h-3.5 text-blue-600" />
+            <Sliders className={`w-3.5 h-3.5 ${activeTab === 'revisar_estructura' ? 'text-blue-300' : 'text-blue-600'}`} />
             <span>Revisar mi estructura</span>
             {configDiagnostics.length > 0 && (
               <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-rose-600 text-white font-mono">
@@ -239,52 +239,52 @@ export const TotaliaBuilderAssistantModal: React.FC<TotaliaBuilderAssistantModal
           <button
             type="button"
             onClick={() => setActiveTab('sugerir_mapeos')}
-            className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
               activeTab === 'sugerir_mapeos'
-                ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
             }`}
           >
-            <Database className="w-3.5 h-3.5 text-emerald-600" />
+            <Database className={`w-3.5 h-3.5 ${activeTab === 'sugerir_mapeos' ? 'text-emerald-300' : 'text-emerald-600'}`} />
             <span>Sugerir correspondencias</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('explicar_error')}
-            className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
               activeTab === 'explicar_error'
-                ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
             }`}
           >
-            <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+            <AlertCircle className={`w-3.5 h-3.5 ${activeTab === 'explicar_error' ? 'text-amber-300' : 'text-amber-600'}`} />
             <span>Explicar errores</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('ayudame_a_crear')}
-            className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
               activeTab === 'ayudame_a_crear'
-                ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
             }`}
           >
-            <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+            <Sparkles className={`w-3.5 h-3.5 ${activeTab === 'ayudame_a_crear' ? 'text-purple-300' : 'text-purple-600'}`} />
             <span>Proponer campos</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('evaluar_impacto')}
-            className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
               activeTab === 'evaluar_impacto'
-                ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
             }`}
           >
-            <ShieldCheck className="w-3.5 h-3.5 text-sky-600" />
+            <ShieldCheck className={`w-3.5 h-3.5 ${activeTab === 'evaluar_impacto' ? 'text-sky-300' : 'text-sky-600'}`} />
             <span>Evaluar impacto</span>
           </button>
 
@@ -292,13 +292,13 @@ export const TotaliaBuilderAssistantModal: React.FC<TotaliaBuilderAssistantModal
             <button
               type="button"
               onClick={() => setActiveTab('comparar_revision')}
-              className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
                 activeTab === 'comparar_revision'
-                  ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                  : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
               }`}
             >
-              <GitBranch className="w-3.5 h-3.5 text-indigo-600" />
+              <GitBranch className={`w-3.5 h-3.5 ${activeTab === 'comparar_revision' ? 'text-indigo-300' : 'text-indigo-600'}`} />
               <span>Comparar con base (v{baseOutput.version})</span>
             </button>
           )}
@@ -307,20 +307,20 @@ export const TotaliaBuilderAssistantModal: React.FC<TotaliaBuilderAssistantModal
             <button
               type="button"
               onClick={() => setActiveTab('analizar_origen')}
-              className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-all duration-150 ${
                 activeTab === 'analizar_origen'
-                  ? 'bg-white text-[#1E4E8C] shadow-xs border border-slate-200'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-[#0F1F38] text-white shadow-xs border border-[#0F1F38]'
+                  : 'bg-white/60 text-slate-700 hover:bg-white hover:text-[#1E4E8C] border border-transparent hover:border-slate-200'
               }`}
             >
-              <RefreshCw className="w-3.5 h-3.5 text-rose-600" />
+              <RefreshCw className={`w-3.5 h-3.5 ${activeTab === 'analizar_origen' ? 'text-rose-300' : 'text-rose-600'}`} />
               <span>Cambios en origen ({sourceStructureImpact.impactedCount})</span>
             </button>
           )}
         </div>
 
         {/* Modal Body */}
-        <div className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+        <div key={activeTab} className="tr-animate-enter p-5 overflow-y-auto space-y-4 flex-1 text-xs bg-slate-50/40">
           {/* Banner if output is Immutable */}
           {isImmutable && (
             <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 flex items-start justify-between gap-3">

@@ -835,9 +835,9 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   const delivery = interpretation?.deliveryRequirements;
 
   return (
-    <div className="border border-slate-200 rounded-lg bg-white overflow-hidden shadow-xs">
+    <div className="tr-animate-enter border border-slate-200/90 rounded-xl bg-white overflow-hidden shadow-md">
       {/* Header with exact Application Logo for TOTALiA® */}
-      <div className="px-4 py-3 bg-[#0F1F38] text-white flex items-center justify-between gap-3">
+      <div className="px-5 py-3.5 bg-gradient-to-r from-[#0F1F38] via-[#13294B] to-[#173562] text-white flex items-center justify-between gap-3 border-b border-slate-800/80">
         <TotaliaBrandLockup
           title="Importación e interpretación de anexo normativo con TOTALiA®"
           subtitle="Incorporación de nuevas normatividades (Escenario A) y actualización comparada de existentes (Escenario B)"
@@ -849,12 +849,16 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
             type="button"
             onClick={onClose}
             aria-label="Cerrar importador de anexo normativo"
-            className="p-1 rounded text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+            className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         )}
       </div>
+
+      {isAnalyzing && (
+        <div className="h-1.5 w-full tr-shimmer-bar" aria-hidden="true" />
+      )}
 
       <div className={compact ? 'p-4 space-y-4 text-xs' : 'p-5 space-y-4 text-xs'}>
         {/* Upload Dropzone */}
@@ -869,10 +873,10 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
             setIsDragging(false);
             handleSelectFile(e.dataTransfer.files?.[0]);
           }}
-          className={`border-2 border-dashed rounded-md p-4 text-center transition-colors ${
+          className={`border-2 border-dashed rounded-xl p-5 text-center transition-all duration-200 ${
             isDragging
-              ? 'border-[#1E4E8C] bg-blue-50/70'
-              : 'border-slate-300 bg-slate-50/60 hover:border-slate-400'
+              ? 'border-[#1E4E8C] bg-blue-50/80 scale-[1.005] shadow-sm'
+              : 'border-slate-300 bg-gradient-to-b from-slate-50/50 to-slate-100/50 hover:border-[#1E4E8C]/60 hover:bg-blue-50/20'
           }`}
         >
           <input
@@ -884,12 +888,12 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
             className="hidden"
           />
 
-          <div className="flex flex-col items-center gap-2">
-            <div className="w-9 h-9 rounded-md bg-white border border-slate-200 flex items-center justify-center text-[#1E4E8C]">
-              <Upload className="w-4 h-4" />
+          <div className="flex flex-col items-center gap-2.5">
+            <div className="w-11 h-11 rounded-xl bg-white border border-slate-200 shadow-xs flex items-center justify-center text-[#1E4E8C] transition-transform duration-200 hover:scale-105">
+              <Upload className="w-5 h-5" />
             </div>
             <div>
-              <p className="font-semibold text-slate-800">
+              <p className="font-bold text-slate-900 text-xs sm:text-[13px]">
                 Arrastre aquí el anexo normativo, circular técnica o plantilla oficial
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
@@ -899,7 +903,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="mt-1 px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 font-semibold cursor-pointer"
+              className="mt-1 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] text-slate-800 hover:text-[#1E4E8C] font-semibold shadow-2xs transition-all duration-150 active:scale-[0.98] cursor-pointer"
             >
               Seleccionar archivo
             </button>
@@ -908,8 +912,8 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
 
         {/* Selected File Bar & Notes */}
         {selectedFile && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border border-slate-200 bg-slate-50">
+          <div className="tr-animate-enter space-y-3 bg-slate-50/70 p-3.5 rounded-xl border border-slate-200/90">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center gap-2 min-w-0">
                 {renderFileKindIcon(selectedFile.name)}
                 <span className="font-semibold text-slate-900 truncate">
@@ -927,7 +931,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                   setInterpretation(null);
                   setErrorMsg(null);
                 }}
-                className="text-[11px] text-slate-500 hover:text-rose-700 font-medium cursor-pointer"
+                className="text-[11px] text-slate-500 hover:text-rose-700 font-semibold transition-colors cursor-pointer"
               >
                 Quitar archivo
               </button>
@@ -946,7 +950,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                 value={userNotes}
                 onChange={(e) => setUserNotes(e.target.value)}
                 placeholder="Ej. Tomar únicamente la hoja 'Estructura Detalle', o indicar si es actualización de un formato vigente..."
-                className="w-full border border-slate-300 rounded-md px-3 py-1.5 text-xs bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C]"
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C] focus:ring-2 focus:ring-[#1E4E8C]/15 transition-all"
               />
             </div>
 
@@ -955,7 +959,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                 <button
                   type="button"
                   onClick={handleCancelAnalysis}
-                  className="px-3 py-2 rounded-md border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-2 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>Cancelar interpretación</span>
@@ -965,7 +969,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                 type="button"
                 disabled={isAnalyzing}
                 onClick={handleAnalyzeWithTotalia}
-                className="px-4 py-2 rounded-md bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white font-semibold flex items-center gap-2 cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white font-semibold shadow-xs hover:shadow transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer"
               >
                 {isAnalyzing ? (
                   <>
