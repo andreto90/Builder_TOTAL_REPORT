@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   FileCheck2,
   FileDiff,
+  FilePlus2,
   FileSpreadsheet,
   FileText,
   GitBranch,
@@ -15,6 +16,7 @@ import {
   Package,
   RefreshCw,
   ShieldCheck,
+  Table2,
   Upload,
   X,
 } from 'lucide-react';
@@ -53,6 +55,15 @@ import {
   ReceivingOrganismDefinition,
   RegulatoryFormat,
 } from '../domain/types';
+import {
+  applyAcceptedComparisonProposals,
+  compareDocumentInterpretations,
+} from '../domain/documentComparison';
+import {
+  DeterministicSampleRecordsTabView,
+  NormalizedStructureTabView,
+  ScenarioABDocumentComparisonTabView,
+} from './NormalizedInterpretationReviewTabs';
 import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { TotaliaBrandLockup } from './TotalReportLogo';
 
@@ -166,20 +177,36 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   compact = false,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const complementaryFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [complementaryFile, setComplementaryFile] = useState<File | null>(null);
   const [userNotes, setUserNotes] = useState<string>('');
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [analysisProgressLabel, setAnalysisProgressLabel] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [interpretation, setInterpretation] =
     useState<NormativeAnnexInterpretation | null>(null);
+  const [scenarioAInterpretation, setScenarioAInterpretation] =
+    useState<NormativeAnnexInterpretation | null>(null);
+  const [scenarioBInterpretation, setScenarioBInterpretation] =
+    useState<NormativeAnnexInterpretation | null>(null);
+  const [acceptedComparisonProposalIds, setAcceptedComparisonProposalIds] = useState<string[]>([]);
+  const [comparisonAppliedBanner, setComparisonAppliedBanner] = useState<string | null>(null);
 
   // Scenario selection: A = Incorporación nueva normatividad, B = Actualización existente
   const [scenarioMode, setScenarioMode] = useState<'new' | 'update'>(
     defaultScenario === 'update' ? 'update' : 'new'
   );
   const [activeTab, setActiveTab] = useState<
-    'diffs' | 'fields' | 'validations' | 'delivery' | 'uninterpreted'
+    | 'diffs'
+    | 'fields'
+    | 'validations'
+    | 'delivery'
+    | 'normalized'
+    | 'samples'
+    | 'comparison_ab'
+    | 'uninterpreted'
   >('fields');
 
   // Human-editable metadata for confirmation
@@ -313,7 +340,13 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
         (defaultScenario === 'auto' && Boolean(bestFmt && candidateOutput)));
 
     setScenarioMode(shouldDefaultUpdate ? 'update' : 'new');
-    setActiveTab(shouldDefaultUpdate ? 'diffs' : 'fields');
+    setActiveTab((prev) =>
+      prev === 'comparison_ab'
+        ? 'comparison_ab'
+        : shouldDefaultUpdate
+        ? 'diffs'
+        : 'fields'
+    );
     setConfirmVersionUpdateFormat(Boolean(bestFmt));
   }, [interpretation]);
 
@@ -521,6 +554,15 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     });
   }, [targetExistingOutput, associations, regulatoryFormats, configuredOutputs]);
 
+  const documentComparisonReport = useMemo(() => {
+    if (!scenarioAInterpretation || !scenarioBInterpretation) return null;
+    return compareDocumentInterpretations({
+      scenarioA: scenarioAInterpretation,
+      scenarioB: scenarioBInterpretation,
+      officialSourceDoc: normativeSourceDoc || undefined,
+    });
+  }, [scenarioAInterpretation, scenarioBInterpretation, normativeSourceDoc]);
+
   const handleSelectFile = (file: File | null | undefined) => {
     if (!file) return;
     setErrorMsg(null);
@@ -532,6 +574,50 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     }
     setSelectedFile(file);
     setInterpretation(null);
+    setScenarioAInterpretation(null);
+    setScenarioBInterpretation(null);
+    setAcceptedComparisonProposalIds([]);
+    setComparisonAppliedBanner(null);
+  };
+
+  const handleSelectComplementaryFile = (file: File | null | undefined) => {
+    if (!file) return;
+    setErrorMsg(null);
+    const check = validateAnnexUploadFile(file.name, file.type, file.size);
+    if (!check.ok) {
+      setErrorMsg(check.error || 'Archivo de análisis interno no admitido.');
+      setComplementaryFile(null);
+      return;
+    }
+    setComplementaryFile(file);
+    setScenarioBInterpretation(null);
+    setAcceptedComparisonProposalIds([]);
+    setComparisonAppliedBanner(null);
+  };
+
+  const handleToggleComparisonProposal = (proposalId: string) => {
+    setAcceptedComparisonProposalIds((prev) =>
+      prev.includes(proposalId)
+        ? prev.filter((id) => id !== proposalId)
+        : [...prev, proposalId]
+    );
+  };
+
+  const handleApplyAcceptedComparisonProposals = () => {
+    if (!scenarioAInterpretation || !scenarioBInterpretation || !documentComparisonReport) {
+      return;
+    }
+    const { mergedInterpretation, appliedProposalCount } =
+      applyAcceptedComparisonProposals({
+        scenarioA: scenarioAInterpretation,
+        scenarioB: scenarioBInterpretation,
+        comparison: documentComparisonReport,
+        acceptedProposalIds: acceptedComparisonProposalIds,
+      });
+    setInterpretation(mergedInterpretation);
+    setComparisonAppliedBanner(
+      `Se aplicaron explícitamente ${appliedProposalCount} propuesta(s) del análisis interno complementario sobre el borrador base del anexo oficial, preservando trazabilidad independiente de ambas fuentes.`
+    );
   };
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -549,9 +635,47 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     }
   };
 
-  const handleAnalyzeWithTotalia = async () => {
+  const callInterpretEndpoint = async (
+    bodyPayload: Record<string, unknown>,
+    signal: AbortSignal
+  ): Promise<NormativeAnnexInterpretation> => {
+    const response = await fetch('/api/totalia/interpret-annex', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify(bodyPayload),
+    });
+
+    let data: Record<string, any> | null = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      const retryHint =
+        data?.retryable && data?.retryAfterSeconds
+          ? ` Puede reintentar en aproximadamente ${data.retryAfterSeconds} s.`
+          : '';
+      const attemptsHint =
+        typeof data?.attempts === 'number' && data.attempts > 1
+          ? ` (${data.attempts} intentos realizados)`
+          : '';
+      throw new Error(
+        `${
+          data?.error ||
+          'TOTALiA® no pudo interpretar el anexo normativo en este momento.'
+        }${attemptsHint}${retryHint}`
+      );
+    }
+
+    return data as NormativeAnnexInterpretation;
+  };
+
+  const handleAnalyzeWithTotalia = async (runScenarioABComparison = false) => {
     if (!selectedFile) {
-      setErrorMsg('Seleccione un anexo normativo antes de iniciar la interpretación.');
+      setErrorMsg('Seleccione un anexo normativo oficial antes de iniciar la interpretación.');
       return;
     }
     abortControllerRef.current?.abort();
@@ -560,46 +684,57 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
 
     setIsAnalyzing(true);
     setErrorMsg(null);
+    setComparisonAppliedBanner(null);
     try {
+      setAnalysisProgressLabel('Interpretando Escenario A (anexo normativo oficial)...');
       const base64Data = await readFileAsBase64(selectedFile);
       if (controller.signal.aborted) return;
 
-      const response = await fetch('/api/totalia/interpret-annex', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
+      const scenarioAData = await callInterpretEndpoint(
+        {
           fileName: selectedFile.name,
           mimeType: selectedFile.type,
           base64Data,
           userNotes: userNotes.trim() || undefined,
-        }),
-      });
+        },
+        controller.signal
+      );
 
-      let data: Record<string, any> | null = null;
-      try {
-        data = await response.json();
-      } catch {
-        data = null;
-      }
+      if (controller.signal.aborted) return;
+      setScenarioAInterpretation(scenarioAData);
+      setInterpretation(scenarioAData);
 
-      if (!response.ok) {
-        const retryHint =
-          data?.retryable && data?.retryAfterSeconds
-            ? ` Puede reintentar en aproximadamente ${data.retryAfterSeconds} s.`
-            : '';
-        const attemptsHint =
-          typeof data?.attempts === 'number' && data.attempts > 1
-            ? ` (${data.attempts} intentos realizados)`
-            : '';
-        throw new Error(
-          `${
-            data?.error ||
-            'TOTALiA® no pudo interpretar el anexo normativo en este momento.'
-          }${attemptsHint}${retryHint}`
+      if (runScenarioABComparison && complementaryFile) {
+        setAnalysisProgressLabel(
+          'Interpretando Escenario B (anexo oficial + análisis regulatorio interno)...'
         );
+        const compBase64 = await readFileAsBase64(complementaryFile);
+        if (controller.signal.aborted) return;
+
+        const scenarioBData = await callInterpretEndpoint(
+          {
+            fileName: selectedFile.name,
+            mimeType: selectedFile.type,
+            base64Data,
+            userNotes: userNotes.trim() || undefined,
+            complementaryDocument: {
+              fileName: complementaryFile.name,
+              mimeType: complementaryFile.type,
+              base64Data: compBase64,
+              role: 'Análisis regulatorio interno',
+            },
+          },
+          controller.signal
+        );
+
+        if (controller.signal.aborted) return;
+        setScenarioBInterpretation(scenarioBData);
+        setAcceptedComparisonProposalIds([]);
+        setActiveTab('comparison_ab');
+      } else {
+        setScenarioBInterpretation(null);
+        setAcceptedComparisonProposalIds([]);
       }
-      setInterpretation(data as NormativeAnnexInterpretation);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setErrorMsg('Interpretación cancelada por el usuario.');
@@ -615,6 +750,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
         abortControllerRef.current = null;
       }
       setIsAnalyzing(false);
+      setAnalysisProgressLabel('');
     }
   };
 
@@ -894,10 +1030,10 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
             </div>
             <div>
               <p className="font-bold text-slate-900 text-xs sm:text-[13px]">
-                Arrastre aquí el anexo normativo, circular técnica o plantilla oficial
+                Documento 1 · Anexo normativo oficial, circular técnica o plantilla (Escenario A)
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Formatos admitidos: PDF (.pdf), Word (.docx, .doc), Excel (.xlsx, .xls) e imágenes (.png, .jpg, .webp) · Máx. 15 MB
+                Fuente normativa primaria · Formatos: PDF (.pdf), Word (.docx, .doc), Excel (.xlsx, .xls) e imágenes (.png, .jpg, .webp) · Máx. 15 MB
               </p>
             </div>
             <button
@@ -905,7 +1041,65 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
               onClick={() => fileInputRef.current?.click()}
               className="mt-1 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] text-slate-800 hover:text-[#1E4E8C] font-semibold shadow-2xs transition-all duration-150 active:scale-[0.98] cursor-pointer"
             >
-              Seleccionar archivo
+              Seleccionar anexo oficial
+            </button>
+          </div>
+        </div>
+
+        {/* Optional Document 2: Complementary Internal Regulatory Analysis (Scenario B) */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+          <input
+            ref={complementaryFileInputRef}
+            type="file"
+            accept={ACCEPTED_ANNEX_INPUT_ATTR}
+            aria-label="Seleccionar análisis regulatorio interno complementario"
+            onChange={(e) => handleSelectComplementaryFile(e.target.files?.[0])}
+            className="hidden"
+          />
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-900 text-[11px]">
+              <FilePlus2 className="w-3.5 h-3.5 text-[#1E4E8C] shrink-0" />
+              <span>
+                Documento 2 · Análisis regulatorio interno complementario (Escenario B — opcional)
+              </span>
+            </div>
+            {complementaryFile ? (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
+                {renderFileKindIcon(complementaryFile.name)}
+                <span className="font-semibold truncate">{complementaryFile.name}</span>
+                <span className="font-mono text-slate-500 tabular-nums">
+                  ({Math.max(1, Math.round(complementaryFile.size / 1024))} KB)
+                </span>
+                <span className="text-[10px] text-[#1E4E8C] font-medium">
+                  · Rol: Análisis complementario (no reemplaza al anexo oficial)
+                </span>
+              </div>
+            ) : (
+              <p className="text-[10px] text-slate-600">
+                Opcional (ej. análisis interno compartido por Mary). Si no se carga, la evaluación comparada Escenario B permanece pendiente y se interpreta únicamente el anexo oficial.
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {complementaryFile && (
+              <button
+                type="button"
+                onClick={() => {
+                  setComplementaryFile(null);
+                  setScenarioBInterpretation(null);
+                  setAcceptedComparisonProposalIds([]);
+                }}
+                className="text-[11px] text-slate-500 hover:text-rose-700 font-semibold cursor-pointer"
+              >
+                Quitar
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => complementaryFileInputRef.current?.click()}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] text-slate-700 hover:text-[#1E4E8C] text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {complementaryFile ? 'Cambiar análisis interno' : 'Adjuntar análisis interno'}
             </button>
           </div>
         </div>
@@ -929,6 +1123,10 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                 onClick={() => {
                   setSelectedFile(null);
                   setInterpretation(null);
+                  setScenarioAInterpretation(null);
+                  setScenarioBInterpretation(null);
+                  setAcceptedComparisonProposalIds([]);
+                  setComparisonAppliedBanner(null);
                   setErrorMsg(null);
                 }}
                 className="text-[11px] text-slate-500 hover:text-rose-700 font-semibold transition-colors cursor-pointer"
@@ -954,7 +1152,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               {isAnalyzing && (
                 <button
                   type="button"
@@ -968,26 +1166,50 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
               <button
                 type="button"
                 disabled={isAnalyzing}
-                onClick={handleAnalyzeWithTotalia}
-                className="px-4 py-2 rounded-lg bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white font-semibold shadow-xs hover:shadow transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer"
+                onClick={() => handleAnalyzeWithTotalia(false)}
+                className={`px-4 py-2 rounded-lg font-semibold shadow-xs transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer ${
+                  complementaryFile
+                    ? 'border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 disabled:text-slate-400'
+                    : 'bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white hover:shadow'
+                }`}
               >
-                {isAnalyzing ? (
+                {isAnalyzing && !complementaryFile ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Interpretando anexo normativo con TOTALiA®...</span>
+                    <span>{analysisProgressLabel || 'Interpretando anexo normativo con TOTALiA®...'}</span>
                   </>
                 ) : interpretation ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Volver a interpretar documento</span>
+                    <span>Interpretar solo Escenario A</span>
                   </>
                 ) : (
                   <>
                     <FileCheck2 className="w-4 h-4" />
-                    <span>Interpretar con TOTALiA®</span>
+                    <span>Interpretar con TOTALiA® (Escenario A)</span>
                   </>
                 )}
               </button>
+              {complementaryFile && (
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => handleAnalyzeWithTotalia(true)}
+                  className="px-4 py-2 rounded-lg bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white font-semibold shadow-xs hover:shadow transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer"
+                >
+                  {isAnalyzing ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{analysisProgressLabel || 'Comparando Escenario A vs. B...'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileDiff className="w-4 h-4" />
+                      <span>Interpretar y comparar Escenario A vs. B</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1523,6 +1745,52 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
 
                 <button
                   type="button"
+                  onClick={() => setActiveTab('normalized')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'normalized'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FileCheck2 className="w-3.5 h-3.5" />
+                  <span>
+                    Estructura normalizada ({previewApplied.draft.fields.length})
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('samples')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'samples'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span>Muestra determinista</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('comparison_ab')}
+                  className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'comparison_ab'
+                      ? 'bg-white text-[#1E4E8C] border-t border-x border-slate-200 -mb-px'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FileDiff className="w-3.5 h-3.5" />
+                  <span>
+                    Comparación A vs. B
+                    {documentComparisonReport
+                      ? ` (${documentComparisonReport.summaryCounts.contradictions} contr.)`
+                      : ''}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setActiveTab('uninterpreted')}
                   className={`px-3 py-1.5 rounded-t font-semibold flex items-center gap-1.5 cursor-pointer ${
                     activeTab === 'uninterpreted'
@@ -2039,6 +2307,41 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                         )}
                     </>
                   )}
+                </div>
+              )}
+
+              {/* TAB: NORMALIZED STRUCTURE (Incremento 5.1) */}
+              {activeTab === 'normalized' && (
+                <NormalizedStructureTabView
+                  draft={previewApplied.draft}
+                  family={interpretation.suggestedOutputConfig.recommendedFamily}
+                />
+              )}
+
+              {/* TAB: DETERMINISTIC SAMPLE RECORDS (Incremento 5.1) */}
+              {activeTab === 'samples' && (
+                <DeterministicSampleRecordsTabView
+                  draft={previewApplied.draft}
+                  family={interpretation.suggestedOutputConfig.recommendedFamily}
+                />
+              )}
+
+              {/* TAB: DOCUMENT COMPARISON SCENARIO A VS. SCENARIO B (Incremento 5.1) */}
+              {activeTab === 'comparison_ab' && (
+                <div className="bg-white">
+                  {comparisonAppliedBanner && (
+                    <div className="mx-3.5 mt-3 p-2.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-900 text-[11px] flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                      <span>{comparisonAppliedBanner}</span>
+                    </div>
+                  )}
+                  <ScenarioABDocumentComparisonTabView
+                    comparison={documentComparisonReport}
+                    hasComplementaryFileSelected={Boolean(complementaryFile)}
+                    acceptedProposalIds={acceptedComparisonProposalIds}
+                    onToggleProposal={handleToggleComparisonProposal}
+                    onApplyAcceptedProposals={handleApplyAcceptedComparisonProposals}
+                  />
                 </div>
               )}
 

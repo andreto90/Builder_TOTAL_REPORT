@@ -1,10 +1,14 @@
-import {
+import type {
   ConfiguredOutput,
   CsvParameters,
   DeliveryChannel,
   EmptyDatasetPolicy,
   EvidenceSupportState,
+  FieldConfirmationState,
+  FieldEvidenceEntry,
+  NormativeDocumentRole,
   NormativeSourceDoc,
+  OutputSectionDefinition,
   OutputType,
   OutputValidationRule,
   PackageMemberRole,
@@ -15,22 +19,22 @@ import {
   TxtParameters,
   ValidationLayer,
   XmlParameters,
-} from './types';
+} from './types.ts';
 import {
   buildAutoOutputCode,
   buildAutoTechnicalName,
   buildQuickOutputDefaults,
   buildSmartStructureField,
   recalculateStructureFieldsForFamily,
-} from './engine';
+} from './engine.ts';
 import {
   AMERICAS_AND_EUROPE_COUNTRIES,
   normalizeSearchText,
-} from './jurisdictionsCatalog';
+} from './jurisdictionsCatalog.ts';
 import {
   classifyIntegrityHash,
   computeCanonicalOutputFingerprint,
-} from './cryptoIntegrity';
+} from './cryptoIntegrity.ts';
 
 export const ACCEPTED_ANNEX_EXTENSIONS = [
   '.pdf',
@@ -152,24 +156,61 @@ export type EvidenceClassificationLevel =
   | 'Contradictorio'
   | 'Pendiente';
 
+export type InterpretationSourceOrigin =
+  | 'Anexo oficial'
+  | 'Análisis interno complementario'
+  | 'Ambos (coincidente)'
+  | 'En conflicto (Oficial vs. Interno)';
+
+export interface InterpretedSectionProposal {
+  recordSection: 'Cabecera' | 'Detalle' | 'Cierre / Totales' | 'Nodo raíz / Hecho';
+  recordTypeCode?: string;
+  name: string;
+  description?: string;
+  evidenceLevel?: EvidenceClassificationLevel;
+  documentLocation?: string;
+}
+
+export interface DocumentaryContradictionItem {
+  elementType: 'Campo' | 'Validación' | 'Estructura' | 'Entrega' | 'Metadato';
+  elementKey: string;
+  attribute: string;
+  officialAnnexValue: string;
+  internalAnalysisValue: string;
+  officialLocation?: string;
+  internalLocation?: string;
+  severity: 'Alta' | 'Media';
+  resolutionGuidance: string;
+}
+
 export interface InterpretedFieldProposal {
+  normativeOrder?: number;
   technicalName: string;
   label: string;
   description: string;
   recordSection: 'Cabecera' | 'Detalle' | 'Cierre / Totales' | 'Nodo raíz / Hecho';
+  recordTypeCode?: string;
   dataType: 'Texto' | 'Entero' | 'Decimal' | 'Fecha' | 'Booleano' | 'Catálogo' | 'Registro / Grupo';
   length: number;
   precision?: number;
   scale?: number;
   startPosition?: number;
+  endPosition?: number;
   formatMask: string;
+  allowedValues?: string[];
+  allowedValuesNote?: string;
   paddingChar: ' ' | '0' | 'Ninguno';
   alignment: 'Izquierda' | 'Derecha';
   required: boolean;
+  requiredSpecified?: boolean;
   defaultValue: string;
   evidenceLevel?: EvidenceClassificationLevel;
   documentLocation?: string;
   evidenceNote: string;
+  pendingAttributes?: string[];
+  normativeProtected?: boolean;
+  normativeProtectionReason?: string;
+  sourceOrigin?: InterpretationSourceOrigin;
 }
 
 export interface InterpretedValidationProposal {
@@ -182,6 +223,9 @@ export interface InterpretedValidationProposal {
   evidenceLevel?: EvidenceClassificationLevel;
   documentLocation?: string;
   evidenceNote: string;
+  normativeProtected?: boolean;
+  normativeProtectionReason?: string;
+  sourceOrigin?: InterpretationSourceOrigin;
 }
 
 export interface InterpretedPackageFileProposal {
@@ -226,9 +270,14 @@ export interface UninterpretedAnnexItem {
 }
 
 export interface NormativeAnnexInterpretation {
+  interpretationScenario?: 'A_ANEXO_OFICIAL' | 'B_ANEXO_Y_ANALISIS_INTERNO';
+  sourceRole?: NormativeDocumentRole;
   sourceFileName: string;
   sourceKind: AnnexUploadKind;
   sourceSha256?: string;
+  complementarySourceFileName?: string;
+  complementarySourceKind?: AnnexUploadKind;
+  complementarySourceSha256?: string;
   summary: string;
   confidenceLevel: 'Alta' | 'Media' | 'Baja';
   detectedDocumentMeta: {
@@ -262,19 +311,28 @@ export interface NormativeAnnexInterpretation {
     hasHeaderRecord: boolean;
     hasFooterControlRecord: boolean;
   };
+  suggestedSections?: InterpretedSectionProposal[];
   suggestedFields: InterpretedFieldProposal[];
   suggestedValidations: InterpretedValidationProposal[];
   deliveryRequirements?: InterpretedDeliveryRequirements;
+  documentaryContradictions?: DocumentaryContradictionItem[];
   uninterpretedItems: UninterpretedAnnexItem[];
 }
 
 export interface NormativeFieldOverride {
   label?: string;
+  description?: string;
   dataType?: InterpretedFieldProposal['dataType'];
   length?: number;
+  precision?: number;
+  scale?: number;
+  startPosition?: number;
+  endPosition?: number;
   required?: boolean;
   recordSection?: InterpretedFieldProposal['recordSection'];
   formatMask?: string;
+  allowedValues?: string[];
+  confirmationState?: FieldConfirmationState;
 }
 
 export interface NormativeValidationOverride {
@@ -360,6 +418,7 @@ export interface NormativeComparisonReport {
 export interface AppliedAnnexInterpretationResult {
   draft: ConfiguredOutput;
   normativeSourceDoc?: NormativeSourceDoc;
+  complementarySourceDoc?: NormativeSourceDoc;
   matchedCountry: string;
   matchedRegulatorName: string;
   matchedOutputTypeId: string;
@@ -543,6 +602,25 @@ export function formatEvidenceSourceRef(
   return `TOTALiA® (${sourceFileName}): ${locPart}${note || 'Extraído de anexo normativo'}`.trim();
 }
 
+export function buildStableSectionId(
+  recordSection: StructureField['recordSection'],
+  recordTypeCode?: string
+): string {
+  const baseMap: Record<StructureField['recordSection'], string> = {
+    Cabecera: 'SEC-CABECERA',
+    Detalle: 'SEC-DETALLE',
+    'Cierre / Totales': 'SEC-CIERRE',
+    'Nodo raíz / Hecho': 'SEC-RAIZ',
+  };
+  const base = baseMap[recordSection] || 'SEC-DETALLE';
+  const cleanCode = (recordTypeCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  return cleanCode ? `${base}-${cleanCode}` : base;
+}
+
 function buildFunctionalDocIdHex(seed: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
@@ -556,6 +634,123 @@ function buildFunctionalDocIdHex(seed: string): string {
   const p1 = (h1 >>> 0).toString(16).padStart(8, '0');
   const p2 = (h2 >>> 0).toString(16).padStart(8, '0');
   return `${p1}${p2}`;
+}
+
+export function buildStableNormalizedFieldId(
+  sectionId: string,
+  technicalName: string
+): string {
+  const hex = buildFunctionalDocIdHex(`${sectionId.toLowerCase()}|${technicalName.toLowerCase()}`);
+  return `FLD-NORM-${hex.slice(0, 8).toUpperCase()}`;
+}
+
+export function buildStableNormalizedRuleId(
+  targetFieldOrRole: string,
+  name: string,
+  conditionExpression: string
+): string {
+  const hex = buildFunctionalDocIdHex(
+    `${targetFieldOrRole.toLowerCase()}|${name.toLowerCase()}|${conditionExpression.toLowerCase()}`
+  );
+  return `VAL-NORM-${hex.slice(0, 8).toUpperCase()}`;
+}
+
+/**
+ * Determines which technical properties could not be determined from the normative annex
+ * so they remain explicitly pending instead of being silently fabricated.
+ */
+export function detectFieldPendingAttributes(
+  pf: InterpretedFieldProposal,
+  family: TechnicalFamily
+): string[] {
+  const pending = new Set<string>(
+    (pf.pendingAttributes || []).map((p) => p.trim()).filter(Boolean)
+  );
+
+  const hasExplicitPosLength =
+    typeof pf.startPosition === 'number' &&
+    pf.startPosition > 0 &&
+    typeof pf.endPosition === 'number' &&
+    pf.endPosition >= pf.startPosition;
+
+  if ((!pf.length || pf.length <= 0) && !hasExplicitPosLength) {
+    pending.add('length');
+  }
+  if (pf.dataType === 'Decimal') {
+    if (!pf.precision || pf.precision <= 0) {
+      pending.add('precision');
+    }
+    if (pf.scale === undefined || pf.scale < 0) {
+      pending.add('scale');
+    }
+  }
+  if (pf.requiredSpecified === false) {
+    pending.add('required');
+  }
+  if (pf.dataType === 'Fecha' && !(pf.formatMask || '').trim()) {
+    pending.add('formatMask');
+  }
+  if (
+    pf.dataType === 'Catálogo' &&
+    (!Array.isArray(pf.allowedValues) || pf.allowedValues.length === 0)
+  ) {
+    pending.add('allowedValues');
+  }
+  if (family === 'TXT' && (!pf.startPosition || pf.startPosition <= 0) && (!pf.length || pf.length <= 0)) {
+    pending.add('startPosition');
+    pending.add('endPosition');
+  }
+
+  return Array.from(pending);
+}
+
+export function deriveProtectedFieldAttributes(
+  pf: InterpretedFieldProposal,
+  evidenceLevel: EvidenceClassificationLevel,
+  pendingAttributes: string[]
+): {
+  protectionClass: StructureField['protectionClass'];
+  protectedAttributes: string[];
+  normativeProtectionReason?: string;
+} {
+  const isProtected =
+    pf.normativeProtected === true ||
+    (evidenceLevel === 'Explícito' && pf.sourceOrigin !== 'Análisis interno complementario');
+
+  if (!isProtected) {
+    return {
+      protectionClass:
+        pendingAttributes.length > 0 || evidenceLevel === 'Pendiente' || evidenceLevel === 'Inferido'
+          ? 'Inferida pendiente'
+          : 'Parametrizable',
+      protectedAttributes: [],
+      normativeProtectionReason: pf.normativeProtectionReason?.trim() || undefined,
+    };
+  }
+
+  const protectedAttrs = ['technicalName', 'order', 'recordSection', 'dataType', 'required'];
+  if (!pendingAttributes.includes('length')) protectedAttrs.push('length');
+  if (pf.dataType === 'Decimal' && !pendingAttributes.includes('precision')) {
+    protectedAttrs.push('precision');
+  }
+  if (pf.dataType === 'Decimal' && !pendingAttributes.includes('scale')) {
+    protectedAttrs.push('scale');
+  }
+  if (pf.startPosition && pf.startPosition > 0) {
+    protectedAttrs.push('startPosition', 'endPosition');
+  }
+  if (pf.formatMask?.trim()) protectedAttrs.push('formatMask');
+  if (pf.allowedValues && pf.allowedValues.length > 0) protectedAttrs.push('allowedValues');
+
+  return {
+    protectionClass: 'Normativa protegida',
+    protectedAttributes: Array.from(new Set(protectedAttrs)),
+    normativeProtectionReason:
+      pf.normativeProtectionReason?.trim() ||
+      `Atributos protegidos por sustento explícito en el anexo normativo (${
+        pf.documentLocation || 'especificación oficial'
+      }).`,
+  };
 }
 
 /**
@@ -693,6 +888,8 @@ export function createNormativeSourceDocFromInterpretation(
     status?: NormativeSourceDoc['status'];
     registeredBy?: string;
     nowDate?: string;
+    sourceRole?: NormativeDocumentRole;
+    complementaryOfDocId?: string;
   }
 ): NormativeSourceDoc {
   const meta = interpretation.detectedDocumentMeta;
@@ -743,6 +940,62 @@ export function createNormativeSourceDocFromInterpretation(
     normativeReference: meta.normativeReference || '',
     registeredAt: nowDate,
     registeredBy: overrides?.registeredBy || 'Implementador técnico / regulatorio',
+    sourceRole:
+      overrides?.sourceRole || interpretation.sourceRole || 'Anexo normativo oficial',
+    complementaryOfDocId: overrides?.complementaryOfDocId,
+  };
+}
+
+/**
+ * Builds an independent NormativeSourceDoc record for the complementary internal regulatory
+ * analysis document (Scenario B), keeping its SHA-256 and provenance separate from the official annex.
+ */
+export function createComplementarySourceDocFromInterpretation(
+  interpretation: NormativeAnnexInterpretation,
+  officialDocId: string,
+  overrides?: {
+    jurisdiction?: string;
+    registeredBy?: string;
+    nowDate?: string;
+  }
+): NormativeSourceDoc | undefined {
+  if (!interpretation.complementarySourceFileName) return undefined;
+  const meta = interpretation.detectedDocumentMeta;
+  const nowDate = overrides?.nowDate || new Date().toISOString().slice(0, 10);
+  const seedHex = buildFunctionalDocIdHex(
+    `INTERNAL|${interpretation.complementarySourceFileName}|${officialDocId}`
+  );
+  const rawHash = (interpretation.complementarySourceSha256 || '').trim();
+  const sha256 = rawHash || 'No disponible (sin archivo binario verificado)';
+  const hashInspection = classifyIntegrityHash(rawHash);
+  const resolvedCountry =
+    overrides?.jurisdiction ||
+    resolveCanonicalCountry(meta.country) ||
+    meta.country ||
+    'Internacional';
+
+  return {
+    id: `DOC-INT-${seedHex.slice(0, 8).toUpperCase()}`,
+    title: `Análisis regulatorio interno: ${interpretation.complementarySourceFileName}`,
+    issuer: 'Análisis regulatorio interno (complementario)',
+    jurisdiction: resolvedCountry,
+    versionDeclared: meta.documentVersion || 'Complemento interno',
+    publicationDate: nowDate,
+    sha256,
+    hashVerificationStatus: hashInspection.status,
+    locator: `${interpretation.complementarySourceFileName} · Complemento de ${officialDocId}`,
+    kind:
+      interpretation.complementarySourceKind === 'excel'
+        ? 'Esquema / Taxonomía'
+        : 'Instructivo oficial',
+    status: 'Vigente',
+    fileName: interpretation.complementarySourceFileName,
+    sourceKind: interpretation.complementarySourceKind || 'word_docx',
+    normativeReference: `Complementario a ${meta.normativeReference || officialDocId}`,
+    registeredAt: nowDate,
+    registeredBy: overrides?.registeredBy || 'Implementador técnico / regulatorio',
+    sourceRole: 'Análisis regulatorio interno',
+    complementaryOfDocId: officialDocId,
   };
 }
 
@@ -941,6 +1194,16 @@ export function buildConfiguredOutputFromInterpretation(params: {
       nowDate,
     });
 
+  const complementarySourceDoc = createComplementarySourceDocFromInterpretation(
+    interpretation,
+    normativeSourceDoc.id,
+    {
+      jurisdiction: matchedCountry,
+      registeredBy: responsibleUser,
+      nowDate,
+    }
+  );
+
   const outputType =
     outputTypes.find((t) => t.family === cfg.recommendedFamily) || outputTypes[0];
 
@@ -958,107 +1221,307 @@ export function buildConfiguredOutputFromInterpretation(params: {
         ? {
             ...pf,
             label: override.label ?? pf.label,
+            description: override.description ?? pf.description,
             dataType: override.dataType ?? pf.dataType,
             length: override.length ?? pf.length,
+            precision: override.precision ?? pf.precision,
+            scale: override.scale ?? pf.scale,
+            startPosition: override.startPosition ?? pf.startPosition,
+            endPosition: override.endPosition ?? pf.endPosition,
             required: override.required ?? pf.required,
+            requiredSpecified:
+              override.required !== undefined ? true : pf.requiredSpecified,
             recordSection: override.recordSection ?? pf.recordSection,
             formatMask: override.formatMask ?? pf.formatMask,
+            allowedValues: override.allowedValues ?? pf.allowedValues,
           }
         : pf;
-      return { proposal: merged, originalIndex };
+      return { proposal: merged, originalIndex, override };
     })
     .filter(({ originalIndex }) =>
       acceptedFieldSet ? acceptedFieldSet.has(originalIndex) : true
-    );
+    )
+    .sort((a, b) => {
+      const orderA =
+        typeof a.proposal.normativeOrder === 'number' && a.proposal.normativeOrder > 0
+          ? a.proposal.normativeOrder
+          : a.originalIndex + 1;
+      const orderB =
+        typeof b.proposal.normativeOrder === 'number' && b.proposal.normativeOrder > 0
+          ? b.proposal.normativeOrder
+          : b.originalIndex + 1;
+      return orderA - orderB || a.originalIndex - b.originalIndex;
+    });
 
   const usedTechNames: string[] = [];
-  const sourceFieldProposals: InterpretedFieldProposal[] =
+  const sourceFieldEntries: Array<{
+    proposal: InterpretedFieldProposal;
+    originalIndex: number;
+    override?: NormativeFieldOverride;
+  }> =
     filteredFieldEntries.length > 0
-      ? filteredFieldEntries.map((e) => e.proposal)
+      ? filteredFieldEntries
       : acceptedFieldSet && interpretation.suggestedFields.length > 0
       ? []
       : [
           {
-            technicalName: 'registro_pendiente_revision',
-            label: 'Campo pendiente de definición normativa',
-            description:
-              'El documento no permitió extraer campos detallados automáticamente.',
-            recordSection: 'Detalle' as const,
-            dataType: 'Texto' as const,
-            length: 50,
-            formatMask: 'Alfanumérico',
-            paddingChar: 'Ninguno' as const,
-            alignment: 'Izquierda' as const,
-            required: true,
-            defaultValue: '',
-            evidenceLevel: 'Pendiente' as const,
-            documentLocation: 'No especificada en el documento',
-            evidenceNote: 'Revisar sección de elementos no interpretados.',
+            originalIndex: 0,
+            proposal: {
+              normativeOrder: 1,
+              technicalName: 'registro_pendiente_revision',
+              label: 'Campo pendiente de definición normativa',
+              description:
+                'El documento no permitió extraer campos detallados automáticamente.',
+              recordSection: 'Detalle' as const,
+              dataType: 'Texto' as const,
+              length: 0,
+              formatMask: '',
+              paddingChar: 'Ninguno' as const,
+              alignment: 'Izquierda' as const,
+              required: true,
+              requiredSpecified: false,
+              defaultValue: '',
+              evidenceLevel: 'Pendiente' as const,
+              documentLocation: 'No especificada en el documento',
+              evidenceNote: 'Revisar sección de elementos no interpretados.',
+              pendingAttributes: ['length', 'required'],
+            },
           },
         ];
 
-  const proposedFields: StructureField[] = sourceFieldProposals.map((pf, idx) => {
-    const cleanTech = buildAutoTechnicalName(
-      pf.technicalName || pf.label || `campo_${idx + 1}`,
-      usedTechNames
-    );
-    usedTechNames.push(cleanTech);
+  const proposedFields: StructureField[] = sourceFieldEntries.map(
+    ({ proposal: pf, originalIndex, override }, idx) => {
+      const cleanTech = buildAutoTechnicalName(
+        pf.technicalName || pf.label || `campo_${idx + 1}`,
+        usedTechNames
+      );
+      usedTechNames.push(cleanTech);
 
-    const baseField = buildSmartStructureField({
-      label: pf.label || cleanTech,
-      dataType: pf.dataType || 'Texto',
-      family: outputType.family,
-      existingFields: [],
-      sourceContractId: defaultContractId,
-      required: pf.required,
-      customLength: Math.max(1, pf.length || 20),
-    });
+      const section = pf.recordSection || 'Detalle';
+      const sectionId = buildStableSectionId(section, pf.recordTypeCode);
+      const pendingAttributes = detectFieldPendingAttributes(pf, outputType.family);
+      const hasDerivedPosLength =
+        typeof pf.startPosition === 'number' &&
+        pf.startPosition > 0 &&
+        typeof pf.endPosition === 'number' &&
+        pf.endPosition >= pf.startPosition;
+      const resolvedLength = pendingAttributes.includes('length')
+        ? 0
+        : pf.length > 0
+        ? pf.length
+        : hasDerivedPosLength
+        ? pf.endPosition! - pf.startPosition! + 1
+        : 0;
 
-    const evidenceState = mapEvidenceLevelToSupportState(
-      pf.evidenceLevel,
-      pf.evidenceNote
-    );
-    const isExplicit = evidenceState === 'Sustento explícito';
+      const baseField = buildSmartStructureField({
+        label: pf.label || cleanTech,
+        dataType: pf.dataType || 'Texto',
+        family: outputType.family,
+        existingFields: [],
+        sourceContractId: defaultContractId,
+        required: pf.required,
+        customLength: resolvedLength > 0 ? resolvedLength : undefined,
+      });
 
-    return {
-      ...baseField,
-      id: `FLD-AI-${Date.now().toString().slice(-4)}-${idx + 1}`,
-      technicalName: cleanTech,
-      label: pf.label || cleanTech,
-      description: pf.description || baseField.description,
-      recordSection: pf.recordSection || 'Detalle',
-      order: idx + 1,
-      dataType: pf.dataType || baseField.dataType,
-      length: Math.max(1, pf.length || baseField.length),
-      precision:
-        pf.dataType === 'Decimal' ? pf.precision || pf.length || 18 : baseField.precision,
-      scale: pf.dataType === 'Decimal' ? (pf.scale ?? 2) : baseField.scale,
-      startPosition:
-        outputType.family === 'TXT' && pf.startPosition && pf.startPosition > 0
-          ? pf.startPosition
-          : undefined,
-      formatMask: pf.formatMask || baseField.formatMask,
-      paddingChar: pf.paddingChar || baseField.paddingChar,
-      alignment: pf.alignment || baseField.alignment,
-      required: Boolean(pf.required),
-      nullable: !pf.required,
-      defaultValue: pf.defaultValue || '',
-      protectionClass: isExplicit ? 'Normativa protegida' : 'Inferida pendiente',
-      evidenceState,
-      sourceDocId: normativeSourceDoc.id,
-      documentLocation: pf.documentLocation || undefined,
-      evidenceSourceRef: formatEvidenceSourceRef(
-        interpretation.sourceFileName,
-        pf.documentLocation,
+      const resolvedEvidenceLevel = inferEvidenceLevel(
+        pf.evidenceLevel || (pendingAttributes.length > 0 ? 'Pendiente' : undefined),
         pf.evidenceNote
-      ),
-    };
-  });
+      );
+      const evidenceState = mapEvidenceLevelToSupportState(
+        resolvedEvidenceLevel,
+        pf.evidenceNote
+      );
 
-  const normalizedFields = recalculateStructureFieldsForFamily(
-    proposedFields,
-    outputType.family
+      const protection = deriveProtectedFieldAttributes(
+        pf,
+        resolvedEvidenceLevel,
+        pendingAttributes
+      );
+
+      const resolvedSourceRole: NormativeDocumentRole =
+        pf.sourceOrigin === 'Análisis interno complementario'
+          ? 'Análisis regulatorio interno'
+          : normativeSourceDoc.sourceRole || 'Anexo normativo oficial';
+      const resolvedSourceDocId =
+        resolvedSourceRole === 'Análisis regulatorio interno' && complementarySourceDoc
+          ? complementarySourceDoc.id
+          : normativeSourceDoc.id;
+      const resolvedSourceFileName =
+        resolvedSourceRole === 'Análisis regulatorio interno' &&
+        interpretation.complementarySourceFileName
+          ? interpretation.complementarySourceFileName
+          : interpretation.sourceFileName;
+
+      const evidenceSources: FieldEvidenceEntry[] = [
+        {
+          sourceDocId: resolvedSourceDocId,
+          sourceFileName: resolvedSourceFileName,
+          sourceRole: resolvedSourceRole,
+          evidenceLevel: resolvedEvidenceLevel,
+          documentLocation: pf.documentLocation || undefined,
+          evidenceNote: pf.evidenceNote || 'Extraído de documento normativo.',
+        },
+      ];
+      if (
+        complementarySourceDoc &&
+        (pf.sourceOrigin === 'Ambos (coincidente)' ||
+          pf.sourceOrigin === 'En conflicto (Oficial vs. Interno)')
+      ) {
+        evidenceSources.push({
+          sourceDocId: complementarySourceDoc.id,
+          sourceFileName:
+            interpretation.complementarySourceFileName || complementarySourceDoc.fileName || '',
+          sourceRole: 'Análisis regulatorio interno',
+          evidenceLevel:
+            pf.sourceOrigin === 'En conflicto (Oficial vs. Interno)'
+              ? 'Contradictorio'
+              : resolvedEvidenceLevel,
+          documentLocation: pf.documentLocation || undefined,
+          evidenceNote:
+            pf.sourceOrigin === 'En conflicto (Oficial vs. Interno)'
+              ? `Contradicción detectada frente al análisis interno complementario: ${pf.evidenceNote}`
+              : `Respaldado también por análisis regulatorio interno complementario.`,
+        });
+      }
+
+      const confirmationState: FieldConfirmationState =
+        override?.confirmationState ||
+        (pendingAttributes.length > 0 || resolvedEvidenceLevel === 'Pendiente'
+          ? 'Pendiente de definición'
+          : resolvedEvidenceLevel === 'Contradictorio' || resolvedEvidenceLevel === 'Inferido'
+          ? 'Pendiente de confirmación'
+          : acceptedFieldSet && acceptedFieldSet.has(originalIndex)
+          ? 'Confirmado'
+          : 'Pendiente de confirmación');
+
+      const resolvedStart =
+        pf.startPosition && pf.startPosition > 0 ? pf.startPosition : undefined;
+      const resolvedEnd =
+        pf.endPosition && pf.endPosition > 0
+          ? pf.endPosition
+          : resolvedStart && resolvedLength > 0
+          ? resolvedStart + resolvedLength - 1
+          : undefined;
+
+      const cleanAllowedValues = Array.isArray(pf.allowedValues)
+        ? pf.allowedValues.map((v) => String(v).trim()).filter(Boolean)
+        : [];
+
+      const resolvedPrecision =
+        pf.dataType === 'Decimal'
+          ? pf.precision && pf.precision > 0
+            ? pf.precision
+            : pendingAttributes.includes('precision')
+            ? undefined
+            : resolvedLength || baseField.precision
+          : undefined;
+      const resolvedScale =
+        pf.dataType === 'Decimal'
+          ? pf.scale !== undefined && pf.scale >= 0
+            ? pf.scale
+            : pendingAttributes.includes('scale')
+            ? undefined
+            : baseField.scale
+          : undefined;
+
+      const resolvedMask =
+        (pf.formatMask || '').trim() ||
+        (pendingAttributes.includes('formatMask') ? '' : baseField.formatMask);
+
+      return {
+        ...baseField,
+        id: buildStableNormalizedFieldId(sectionId, cleanTech),
+        technicalName: cleanTech,
+        label: pf.label || cleanTech,
+        description: pf.description || baseField.description,
+        recordSection: section,
+        sectionId,
+        recordTypeCode: pf.recordTypeCode?.trim() || undefined,
+        order: idx + 1,
+        normativeOrder:
+          typeof pf.normativeOrder === 'number' && pf.normativeOrder > 0
+            ? pf.normativeOrder
+            : idx + 1,
+        dataType: pf.dataType || baseField.dataType,
+        length: resolvedLength,
+        precision: resolvedPrecision,
+        scale: resolvedScale,
+        startPosition: resolvedStart,
+        endPosition: resolvedEnd,
+        formatMask: resolvedMask,
+        allowedValues: cleanAllowedValues.length > 0 ? cleanAllowedValues : undefined,
+        allowedValuesNote: pf.allowedValuesNote?.trim() || undefined,
+        paddingChar: pf.paddingChar || baseField.paddingChar,
+        alignment: pf.alignment || baseField.alignment,
+        required: Boolean(pf.required),
+        nullable: !pf.required,
+        defaultValue: pf.defaultValue || '',
+        protectionClass: protection.protectionClass,
+        protectedAttributes:
+          protection.protectedAttributes.length > 0
+            ? protection.protectedAttributes
+            : undefined,
+        normativeProtectionReason: protection.normativeProtectionReason,
+        evidenceState,
+        evidenceLevel: resolvedEvidenceLevel,
+        sourceDocId: resolvedSourceDocId,
+        sourceRole: resolvedSourceRole,
+        documentLocation: pf.documentLocation || undefined,
+        evidenceSources,
+        confirmationState,
+        pendingAttributes: pendingAttributes.length > 0 ? pendingAttributes : undefined,
+        evidenceSourceRef: formatEvidenceSourceRef(
+          resolvedSourceFileName,
+          pf.documentLocation,
+          pf.evidenceNote
+        ),
+      };
+    }
   );
+
+  // Preserve explicit start/end positions when provided in the annex; otherwise recalculate cleanly
+  const hasExplicitAnnexPositions = proposedFields.some(
+    (f) => f.startPosition !== undefined && f.endPosition !== undefined
+  );
+  const normalizedFields = hasExplicitAnnexPositions
+    ? proposedFields.map((f, idx) => ({
+        ...f,
+        order: idx + 1,
+      }))
+    : recalculateStructureFieldsForFamily(proposedFields, outputType.family);
+
+  // Build normalized section definitions (reusable by future visual diagrammer)
+  const sectionMap = new Map<string, OutputSectionDefinition>();
+  for (const sec of interpretation.suggestedSections || []) {
+    const sid = buildStableSectionId(sec.recordSection, sec.recordTypeCode);
+    if (!sectionMap.has(sid)) {
+      sectionMap.set(sid, {
+        id: sid,
+        recordSection: sec.recordSection,
+        recordTypeCode: sec.recordTypeCode?.trim() || undefined,
+        name: sec.name?.trim() || sec.recordSection,
+        order: sectionMap.size + 1,
+        description: sec.description?.trim() || undefined,
+        isNormativeProtected: sec.evidenceLevel === 'Explícito',
+      });
+    }
+  }
+  for (const field of normalizedFields) {
+    const sid = field.sectionId || buildStableSectionId(field.recordSection, field.recordTypeCode);
+    if (!sectionMap.has(sid)) {
+      sectionMap.set(sid, {
+        id: sid,
+        recordSection: field.recordSection,
+        recordTypeCode: field.recordTypeCode,
+        name: field.recordTypeCode
+          ? `${field.recordSection} (${field.recordTypeCode})`
+          : field.recordSection,
+        order: sectionMap.size + 1,
+        isNormativeProtected: field.protectionClass === 'Normativa protegida',
+      });
+    }
+  }
+  const normalizedSections = Array.from(sectionMap.values());
 
   const outputName =
     selection?.overrideOutputName?.trim() ||
@@ -1159,28 +1622,68 @@ export function buildConfiguredOutputFromInterpretation(params: {
     );
 
   const validationRules: OutputValidationRule[] = filteredValidationEntries.map(
-    ({ proposal: v }, idx) => {
+    ({ proposal: v, originalIndex }, idx) => {
+      const resolvedRuleEvLevel = inferEvidenceLevel(v.evidenceLevel, v.evidenceNote);
       const ruleEvidenceState = mapEvidenceLevelToSupportState(
-        v.evidenceLevel,
+        resolvedRuleEvLevel,
         v.evidenceNote
       );
+      const ruleSourceRole: NormativeDocumentRole =
+        v.sourceOrigin === 'Análisis interno complementario'
+          ? 'Análisis regulatorio interno'
+          : normativeSourceDoc.sourceRole || 'Anexo normativo oficial';
+      const ruleSourceDocId =
+        ruleSourceRole === 'Análisis regulatorio interno' && complementarySourceDoc
+          ? complementarySourceDoc.id
+          : normativeSourceDoc.id;
+      const ruleSourceFileName =
+        ruleSourceRole === 'Análisis regulatorio interno' &&
+        interpretation.complementarySourceFileName
+          ? interpretation.complementarySourceFileName
+          : interpretation.sourceFileName;
+      const isProtectedRule =
+        v.normativeProtected === true ||
+        (ruleEvidenceState === 'Sustento explícito' &&
+          ruleSourceRole === 'Anexo normativo oficial');
+
       return {
-        id: `VAL-AI-${Date.now().toString().slice(-4)}-${idx + 1}`,
+        id: buildStableNormalizedRuleId(
+          v.targetFieldTechnicalName || '*',
+          v.name || `Validación normativa ${idx + 1}`,
+          v.conditionExpression || 'NO_NULO'
+        ),
         code: `REG-AI-${String(idx + 1).padStart(2, '0')}`,
         name: v.name || `Validación normativa ${idx + 1}`,
         layer: v.layer || 'Diseño y estructura',
         targetFieldOrRole: v.targetFieldTechnicalName || '*',
         conditionExpression: v.conditionExpression || 'NO_NULO',
         severity: v.severity || 'Advertencia',
-        isNormativeProtected: ruleEvidenceState === 'Sustento explícito',
+        isNormativeProtected: isProtectedRule,
+        normativeProtectionReason:
+          v.normativeProtectionReason?.trim() ||
+          (isProtectedRule
+            ? `Regla respaldada explícitamente por el anexo normativo (${
+                v.documentLocation || 'especificación oficial'
+              }).`
+            : undefined),
         owner: 'Política de salida y entrega',
         diagnosticMessage: v.diagnosticMessage || v.name,
         enabled: true,
         evidenceState: ruleEvidenceState,
-        sourceDocId: normativeSourceDoc.id,
+        evidenceLevel: resolvedRuleEvLevel,
+        sourceDocId: ruleSourceDocId,
+        sourceRole: ruleSourceRole,
         documentLocation: v.documentLocation || undefined,
+        confirmationState:
+          resolvedRuleEvLevel === 'Pendiente'
+            ? 'Pendiente de definición'
+            : resolvedRuleEvLevel === 'Explícito' &&
+              acceptedValidationSet &&
+              acceptedValidationSet.has(originalIndex)
+            ? 'Confirmado'
+            : 'Pendiente de confirmación',
         evidenceSourceRef: formatEvidenceSourceRef(
-          interpretation.sourceFileName,
+          ruleSourceFileName,
           v.documentLocation,
           v.evidenceNote
         ),
@@ -1254,12 +1757,15 @@ export function buildConfiguredOutputFromInterpretation(params: {
     txtParamsOverride: txtOverride,
     xmlParamsOverride: xmlOverride,
     pdfParamsOverride: pdfOverride,
+    sections: normalizedSections,
     validationRules,
     defaultDeliveryChannelId: resolvedChannelId,
     signatureServiceRef,
     encryptionPolicy,
     deliveryConditionsNote,
-    sourceDocIds: [normativeSourceDoc.id],
+    sourceDocIds: complementarySourceDoc
+      ? [normativeSourceDoc.id, complementarySourceDoc.id]
+      : [normativeSourceDoc.id],
     versionHistory: [],
   };
 
@@ -1301,6 +1807,7 @@ export function buildConfiguredOutputFromInterpretation(params: {
   return {
     draft,
     normativeSourceDoc,
+    complementarySourceDoc,
     matchedCountry,
     matchedRegulatorName: resolvedRegulatorName,
     matchedOutputTypeId: outputType.id,

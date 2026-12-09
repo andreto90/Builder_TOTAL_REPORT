@@ -15,7 +15,7 @@ async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
 
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '45mb' }));
 
   app.get('/api/health', (_req, res) => {
     const key = (process.env.GEMINI_API_KEY || '').trim();
@@ -36,7 +36,8 @@ async function startServer() {
     res.on('close', onClose);
 
     try {
-      const { fileName, mimeType, base64Data, userNotes } = req.body || {};
+      const { fileName, mimeType, base64Data, userNotes, complementaryDocument } =
+        req.body || {};
       if (typeof fileName !== 'string' || typeof base64Data !== 'string') {
         res.status(400).json({
           error:
@@ -48,12 +49,46 @@ async function startServer() {
         return;
       }
 
+      let validatedComplementary:
+        | { fileName: string; mimeType: string; base64Data: string; label?: string }
+        | undefined;
+      if (complementaryDocument !== undefined && complementaryDocument !== null) {
+        if (
+          typeof complementaryDocument !== 'object' ||
+          Array.isArray(complementaryDocument) ||
+          typeof complementaryDocument.fileName !== 'string' ||
+          typeof complementaryDocument.base64Data !== 'string'
+        ) {
+          res.status(400).json({
+            error:
+              'Solicitud inválida: complementaryDocument debe incluir fileName y base64Data válidos.',
+            code: 'INVALID_INPUT',
+            retryable: false,
+            attempts: 0,
+          });
+          return;
+        }
+        validatedComplementary = {
+          fileName: complementaryDocument.fileName,
+          mimeType:
+            typeof complementaryDocument.mimeType === 'string'
+              ? complementaryDocument.mimeType
+              : '',
+          base64Data: complementaryDocument.base64Data,
+          label:
+            typeof complementaryDocument.label === 'string'
+              ? complementaryDocument.label
+              : undefined,
+        };
+      }
+
       const interpretation = await interpretNormativeAnnex(
         {
           fileName,
           mimeType: typeof mimeType === 'string' ? mimeType : '',
           base64Data,
           userNotes: typeof userNotes === 'string' ? userNotes : undefined,
+          complementaryDocument: validatedComplementary,
         },
         {
           signal: abortController.signal,

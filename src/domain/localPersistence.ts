@@ -1,4 +1,4 @@
-import { ExecutionRun } from './types';
+import type { ExecutionRun } from './types.ts';
 
 export const PRIMARY_STORAGE_KEY = 'total_report_configurator_state_v15';
 export const LEGACY_STORAGE_KEY = 'total_report_configurator_state_v14';

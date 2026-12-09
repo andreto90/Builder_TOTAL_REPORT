@@ -1,12 +1,12 @@
 import * as XLSX from 'xlsx';
-import {
+import type {
   CatalogSourceFormatEntry,
   ConfiguredOutput,
   DataContract,
   DataContractField,
   FormatOutputAssociation,
   TechnicalFamily,
-} from './types';
+} from './types.ts';
 
 export interface ParsedWorkbookSheet {
   sheetName: string;

@@ -9,11 +9,19 @@ import {
   type UninterpretedAnnexItem,
 } from '../src/domain/annexInterpreterTypes.ts';
 
+export interface ComplementaryDocumentPayload {
+  fileName: string;
+  mimeType: string;
+  base64Data: string;
+  label?: string;
+}
+
 export interface InterpretAnnexRequestPayload {
   fileName: string;
   mimeType: string;
   base64Data: string;
   userNotes?: string;
+  complementaryDocument?: ComplementaryDocumentPayload;
 }
 
 export type TotaliaErrorCode =
@@ -69,7 +77,7 @@ export interface InterpretAnnexOptions {
   }) => Promise<{ text?: string | null }>;
 }
 
-const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 90_000;
 const DEFAULT_MAX_RETRIES = 2; // Up to 3 total attempts (initial + 2 retries)
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 10_000;
@@ -540,11 +548,40 @@ const ANNEX_INTERPRETATION_SCHEMA = {
         'hasFooterControlRecord',
       ],
     },
+    suggestedSections: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          recordSection: {
+            type: Type.STRING,
+            enum: ['Cabecera', 'Detalle', 'Cierre / Totales', 'Nodo raíz / Hecho'],
+          },
+          recordTypeCode: { type: Type.STRING },
+          name: { type: Type.STRING },
+          description: { type: Type.STRING },
+          evidenceLevel: {
+            type: Type.STRING,
+            enum: ['Explícito', 'Inferido', 'Contradictorio', 'Pendiente'],
+          },
+          documentLocation: { type: Type.STRING },
+        },
+        required: [
+          'recordSection',
+          'recordTypeCode',
+          'name',
+          'description',
+          'evidenceLevel',
+          'documentLocation',
+        ],
+      },
+    },
     suggestedFields: {
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
         properties: {
+          normativeOrder: { type: Type.NUMBER },
           technicalName: { type: Type.STRING },
           label: { type: Type.STRING },
           description: { type: Type.STRING },
@@ -552,6 +589,7 @@ const ANNEX_INTERPRETATION_SCHEMA = {
             type: Type.STRING,
             enum: ['Cabecera', 'Detalle', 'Cierre / Totales', 'Nodo raíz / Hecho'],
           },
+          recordTypeCode: { type: Type.STRING },
           dataType: {
             type: Type.STRING,
             enum: [
@@ -568,10 +606,17 @@ const ANNEX_INTERPRETATION_SCHEMA = {
           precision: { type: Type.NUMBER },
           scale: { type: Type.NUMBER },
           startPosition: { type: Type.NUMBER },
+          endPosition: { type: Type.NUMBER },
           formatMask: { type: Type.STRING },
+          allowedValues: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          allowedValuesNote: { type: Type.STRING },
           paddingChar: { type: Type.STRING, enum: [' ', '0', 'Ninguno'] },
           alignment: { type: Type.STRING, enum: ['Izquierda', 'Derecha'] },
           required: { type: Type.BOOLEAN },
+          requiredSpecified: { type: Type.BOOLEAN },
           defaultValue: { type: Type.STRING },
           evidenceLevel: {
             type: Type.STRING,
@@ -579,25 +624,50 @@ const ANNEX_INTERPRETATION_SCHEMA = {
           },
           documentLocation: { type: Type.STRING },
           evidenceNote: { type: Type.STRING },
+          pendingAttributes: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          normativeProtected: { type: Type.BOOLEAN },
+          normativeProtectionReason: { type: Type.STRING },
+          sourceOrigin: {
+            type: Type.STRING,
+            enum: [
+              'Anexo oficial',
+              'Análisis interno complementario',
+              'Ambos (coincidente)',
+              'En conflicto (Oficial vs. Interno)',
+            ],
+          },
         },
         required: [
+          'normativeOrder',
           'technicalName',
           'label',
           'description',
           'recordSection',
+          'recordTypeCode',
           'dataType',
           'length',
           'precision',
           'scale',
           'startPosition',
+          'endPosition',
           'formatMask',
+          'allowedValues',
+          'allowedValuesNote',
           'paddingChar',
           'alignment',
           'required',
+          'requiredSpecified',
           'defaultValue',
           'evidenceLevel',
           'documentLocation',
           'evidenceNote',
+          'pendingAttributes',
+          'normativeProtected',
+          'normativeProtectionReason',
+          'sourceOrigin',
         ],
       },
     },
@@ -628,6 +698,17 @@ const ANNEX_INTERPRETATION_SCHEMA = {
           },
           documentLocation: { type: Type.STRING },
           evidenceNote: { type: Type.STRING },
+          normativeProtected: { type: Type.BOOLEAN },
+          normativeProtectionReason: { type: Type.STRING },
+          sourceOrigin: {
+            type: Type.STRING,
+            enum: [
+              'Anexo oficial',
+              'Análisis interno complementario',
+              'Ambos (coincidente)',
+              'En conflicto (Oficial vs. Interno)',
+            ],
+          },
         },
         required: [
           'name',
@@ -639,6 +720,9 @@ const ANNEX_INTERPRETATION_SCHEMA = {
           'evidenceLevel',
           'documentLocation',
           'evidenceNote',
+          'normativeProtected',
+          'normativeProtectionReason',
+          'sourceOrigin',
         ],
       },
     },
@@ -732,6 +816,37 @@ const ANNEX_INTERPRETATION_SCHEMA = {
         'evidenceNote',
       ],
     },
+    documentaryContradictions: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          elementType: {
+            type: Type.STRING,
+            enum: ['Campo', 'Validación', 'Estructura', 'Entrega', 'Metadato'],
+          },
+          elementKey: { type: Type.STRING },
+          attribute: { type: Type.STRING },
+          officialAnnexValue: { type: Type.STRING },
+          internalAnalysisValue: { type: Type.STRING },
+          officialLocation: { type: Type.STRING },
+          internalLocation: { type: Type.STRING },
+          severity: { type: Type.STRING, enum: ['Alta', 'Media'] },
+          resolutionGuidance: { type: Type.STRING },
+        },
+        required: [
+          'elementType',
+          'elementKey',
+          'attribute',
+          'officialAnnexValue',
+          'internalAnalysisValue',
+          'officialLocation',
+          'internalLocation',
+          'severity',
+          'resolutionGuidance',
+        ],
+      },
+    },
     uninterpretedItems: {
       type: Type.ARRAY,
       items: {
@@ -762,49 +877,72 @@ const ANNEX_INTERPRETATION_SCHEMA = {
     'confidenceLevel',
     'detectedDocumentMeta',
     'suggestedOutputConfig',
+    'suggestedSections',
     'suggestedFields',
     'suggestedValidations',
     'deliveryRequirements',
+    'documentaryContradictions',
     'uninterpretedItems',
   ],
 };
 
-function buildSystemPrompt(fileName: string, userNotes?: string): string {
+function buildSystemPrompt(
+  fileName: string,
+  userNotes?: string,
+  complementaryFileName?: string
+): string {
+  const dualDocRules = complementaryFileName
+    ? `
+REGLAS ESPECIALES DE ESCENARIO B (ANEXO OFICIAL + ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO):
+- Recibes DOS documentos diferenciados:
+  1. DOCUMENTO 1 [FUENTE OFICIAL — ANEXO NORMATIVO]: "${fileName}" (autoridad normativa primaria).
+  2. DOCUMENTO 2 [ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO]: "${complementaryFileName}" (material de apoyo/interpretación interna; NUNCA reemplaza la norma oficial).
+- Para CADA campo y validación indica con exactitud su origen en "sourceOrigin":
+  * "Anexo oficial": definido únicamente en el anexo normativo oficial.
+  * "Análisis interno complementario": aporte o aclaración presente solo en el análisis interno (NUNCA lo marques como normativa protegida ni lo presentes como exigencia oficial sin respaldo).
+  * "Ambos (coincidente)": consistente entre anexo oficial y análisis interno.
+  * "En conflicto (Oficial vs. Interno)": ambos documentos divergen en tipo, longitud, obligatoriedad, orden, valores permitidos o regla.
+- Si existe CUALQUIER contradicción entre el anexo oficial y el análisis interno:
+  1. Regístrala explícitamente en "documentaryContradictions" indicando el valor del anexo oficial, el valor del análisis interno, ambas ubicaciones y la recomendación de resolución.
+  2. Marca el campo o validación con "evidenceLevel": "Contradictorio" y "sourceOrigin": "En conflicto (Oficial vs. Interno)".
+  3. Conserva el valor del anexo oficial como referencia primaria, señalando claramente el contraste del análisis interno en "evidenceNote".`
+    : `
+- En este análisis de Escenario A (solo anexo normativo oficial "${fileName}"), asigna "sourceOrigin": "Anexo oficial" a todos los elementos extraídos del documento, y deja "documentaryContradictions" vacío [] salvo que el propio anexo contenga contradicciones internas entre sus secciones.`;
+
   return `Eres TOTALiA®, el motor inteligente de arquitectura regulatoria de TÓTAL REPORT®.
-Tu misión es analizar un anexo normativo regulatorio real o técnico cargado por el usuario (archivo "${fileName}") y proponer la estructura completa de la salida de datos junto con sus parámetros técnicos, validaciones, condiciones de entrega y mapeo conceptual, en español técnico preciso.
+Tu misión es analizar un anexo normativo regulatorio real o técnico cargado por el usuario (archivo "${fileName}"${
+    complementaryFileName ? ` + análisis regulatorio interno complementario "${complementaryFileName}"` : ''
+  }) y proponer la estructura normalizada completa de la salida de datos junto con sus secciones, tipos de registro, parámetros técnicos, valores permitidos, validaciones, restricciones de protección normativa y condiciones de entrega, en español técnico preciso.
 
 REGLAS ESTRICTAS DE VERACIDAD Y TRANSPARENCIA (CERO INVENCIÓN):
-1. Extrae únicamente lo que esté explícitamente documentado o claramente deducible en el documento adjunto. NUNCA inventes campos, reglas, canales, empaquetados, firmas, cifrados ni referencias de páginas o numerales inexistentes.
-2. Si un aspecto NO aparece en el documento, está borroso/cortado, resulta ambiguo o depende de una tabla anexa no incluida (por ejemplo: codificación exacta, delimitador, longitud de un campo, formato de fecha, separador decimal, reglas de cuadre/totales, empaquetado, firma digital, cifrado, canal de transmisión, nomenclatura oficial de archivo, o tipos de entidad obligados), **DEBES reportarlo explícitamente en el arreglo "uninterpretedItems"** indicando:
-   - category (categoría exacta del aspecto)
-   - aspect (nombre corto de lo que faltó o no se pudo interpretar)
-   - reason (explicación clara de por qué no pudo interpretarse desde el documento)
-   - recommendedAction (qué debe verificar o diligenciar manualmente el usuario).
-3. Clasificación de evidencia ("evidenceLevel") y trazabilidad ("documentLocation" y "evidenceNote") para CADA campo, validación y condición de entrega:
+1. Extrae únicamente lo que esté explícitamente documentado o claramente deducible en el documento adjunto. NUNCA inventes campos, longitudes, obligatoriedad, valores permitidos, reglas, canales, empaquetados, firmas, cifrados ni referencias de páginas o numerales inexistentes.
+2. Si una propiedad de un campo NO aparece o no puede determinarse con certeza en el documento (por ejemplo: longitud, precisión, escala, obligatoriedad, máscara de fecha, valores permitidos de catálogo o posiciones):
+   - NO inventes un valor regulatorio de relleno.
+   - Si falta la longitud, pon "length": 0; si falta obligatoriedad explícita, pon "requiredSpecified": false; si faltan valores permitidos, deja "allowedValues": [].
+   - Registra el nombre de cada propiedad faltante en "pendingAttributes" (ej. ["length", "formatMask", "required", "allowedValues", "precision", "scale"]) y clasifica "evidenceLevel": "Pendiente" cuando el campo requiera definición faltante.
+   - Reporta también las ausencias estructurales en "uninterpretedItems" indicando category, aspect, reason y recommendedAction.
+3. Preserva estrictamente el orden normativo y las secciones / tipos de registro:
+   - Lista en "suggestedSections" cada sección y tipo de registro detectado (Cabecera, Detalle, Cierre / Totales, Nodo raíz / Hecho) con su código de tipo de registro ("recordTypeCode", ej. "Tipo 1", "01", "" si no aplica).
+   - Asigna "normativeOrder" consecutivo (1, 2, 3...) exactamente en el orden en que aparecen en el anexo normativo.
+   - Para archivos posicionales o cuando el anexo especifique posiciones, extrae tanto "startPosition" como "endPosition" exactos (o 0 si no aplica).
+   - Extrae "allowedValues" (arreglo de códigos/valores válidos explícitos en el anexo, o [] si no hay dominio enumerado) y "allowedValuesNote".
+4. Clasificación de evidencia ("evidenceLevel"), protección normativa ("normativeProtected", "normativeProtectionReason") y trazabilidad ("documentLocation", "evidenceNote") para CADA campo, validación y condición de entrega:
    - "Explícito": el requisito aparece expresamente indicado en el documento adjunto.
    - "Inferido": se deduce técnicamente a partir del contexto o ejemplos, pero requiere confirmación humana.
-   - "Contradictorio": dos secciones del documento expresan valores o reglas incompatibles entre sí.
+   - "Contradictorio": dos secciones o documentos expresan valores o reglas incompatibles entre sí.
    - "Pendiente": se menciona el concepto pero falta definición exacta en el documento.
+   - Marca "normativeProtected": true únicamente cuando el campo o validación sea una exigencia explícita del anexo normativo oficial; explica brevemente el motivo en "normativeProtectionReason".
    - En "documentLocation" indica únicamente la ubicación verificable en el documento (ej. "Página 3, Tabla 2, fila 4", "Numeral 4.2", "Hoja Estructura, fila 8") o "No especificada en el documento" si no hay referencia identificable.
-   - En "evidenceNote" resume el sustento exacto o por qué se clasificó como inferido/contradictorio/pendiente.
-4. Para "deliveryRequirements" (solo documenta lo que figure en el anexo):
-   - Detecta si la entrega exige múltiples archivos ("isMultiFile": true) y lista cada archivo en "packageFiles" con su rol ("Principal", "Detalle", "Anexo", "Control / Resumen" o "Evidencia interna"), cardinalidad, patrón de nombre y descripción. Si es un solo archivo, deja "isMultiFile": false y "packageFiles": [].
+5. Para "deliveryRequirements" (solo documenta lo que figure en el anexo):
+   - Detecta si la entrega exige múltiples archivos ("isMultiFile": true) y lista cada archivo en "packageFiles" con su rol, cardinalidad, patrón de nombre y descripción. Si es un solo archivo, deja "isMultiFile": false y "packageFiles": [].
    - Detecta empaquetado ("Sin empaquetar", "ZIP", "GZIP") y tamaño máximo en MB ("maxPackageSizeMb": 0 si no se menciona).
-   - Detecta exigencia de firma digital ("digitalSignatureRequired", "digitalSignatureStandard") y cifrado ("encryptionRequired", "encryptionPolicy", "encryptionDetail").
-   - Detecta canal de transmisión ("transmissionChannel", ej. SFTP, Portal Web, API REST, WebService; cadena vacía "" si no se menciona), convenciones de nombrado ("namingConventionNotes") y restricciones particulares ("particularRestrictions").
-   - Si el documento NO menciona condiciones de empaquetado, firma, cifrado o transmisión, deja los valores neutros ("Sin empaquetar", false, "", []) y repórtalo en "uninterpretedItems" bajo "Transmisión y nomenclatura".
-5. Para "recommendedFamily":
-   - Usa "TXT" si es archivo plano posicional de ancho fijo o multirregistro.
-   - Usa "CSV" si es archivo plano delimitado por ';', ',', '|' o tabulador.
-   - Usa "XML" si especifica XML/XSD/SOAP.
-   - Usa "XBRL" si especifica taxonomía XBRL / iXBRL.
-   - Usa "AVRO" si especifica Apache Avro / OCF.
-   - Usa "XLSX" si exige libro Excel / proforma tabular.
-   - Usa "PDF" si exige documento paginado PDF / PDF-A.
-6. Para "fileNamePattern", usa variables válidas de TÓTAL REPORT® cuando corresponda (ej. "{entidad}_{formato}_{periodo}_v{version}.{ext}" o el patrón oficial mencionado en el anexo).
-7. Para campos decimales en TXT/CSV, asigna precision y scale adecuados (ej. 18 y 2); para campos no decimales pon precision: 0 y scale: 0. Para campos TXT posicionales calcula startPosition consecutivo empezando en 1 cuando esté disponible (o 0 si no es ancho fijo).
-8. Para "technicalName", usa snake_case sin tildes ni caracteres especiales.
-9. En "detectedDocumentMeta", extrae "documentVersion" (ej. "v1.0", "Circular 015-2026") y "publicationDate" (YYYY-MM-DD si aparece o "" si no figura).
+   - Detecta exigencia de firma digital, cifrado, canal de transmisión, convenciones de nombrado y restricciones particulares.
+   - Si el documento NO menciona condiciones de empaquetado, firma, cifrado o transmisión, deja los valores neutros y repórtalo en "uninterpretedItems" bajo "Transmisión y nomenclatura".
+6. Para "recommendedFamily": TXT (ancho fijo o multirregistro), CSV (delimitado por ';', ',', '|' o tabulador), XML (XML/XSD/SOAP), XBRL, AVRO, XLSX o PDF.
+7. Para "fileNamePattern", usa variables válidas de TÓTAL REPORT® cuando corresponda (ej. "{entidad}_{formato}_{periodo}_v{version}.{ext}" o el patrón oficial del anexo).
+8. Para campos decimales explícitos, asigna precision y scale según el anexo; para campos no decimales pon precision: 0 y scale: 0.
+9. Para "technicalName", usa snake_case sin tildes ni caracteres especiales.
+10. En "detectedDocumentMeta", extrae "documentVersion" y "publicationDate" (YYYY-MM-DD si aparece o "" si no figura).${dualDocRules}
 ${userNotes && userNotes.trim() ? `\nNOTAS ADICIONALES DEL USUARIO:\n${userNotes.trim()}\n` : ''}
 Devuelve ÚNICAMENTE el objeto JSON conforme al schema.`;
 }
@@ -815,7 +953,7 @@ export async function interpretNormativeAnnex(
 ): Promise<NormativeAnnexInterpretation> {
   const {
     signal,
-    timeoutMs = DEFAULT_ATTEMPT_TIMEOUT_MS,
+    timeoutMs = payload.complementaryDocument ? 110_000 : DEFAULT_ATTEMPT_TIMEOUT_MS,
     maxRetries = DEFAULT_MAX_RETRIES,
     baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
     maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
@@ -858,6 +996,58 @@ export async function interpretNormativeAnnex(
     });
   }
 
+  // Optional Scenario B: complementary internal regulatory analysis document
+  let compInfo:
+    | {
+        cleanName: string;
+        cleanBase64: string;
+        buffer: Buffer;
+        kind: AnnexUploadKind;
+        normalizedMimeType: string;
+        sha256: string;
+      }
+    | undefined;
+
+  if (payload.complementaryDocument) {
+    const compName = (payload.complementaryDocument.fileName || '').trim();
+    const compBase64 = (payload.complementaryDocument.base64Data || '')
+      .replace(/^data:[^;]+;base64,/, '')
+      .trim();
+    if (!compName || !compBase64) {
+      throw new TotaliaAnnexError({
+        statusCode: 400,
+        code: 'INVALID_INPUT',
+        message:
+          'El documento complementario de análisis interno debe contener nombre y contenido válidos.',
+        retryable: false,
+        attempts: 0,
+      });
+    }
+    const compBuffer = Buffer.from(compBase64, 'base64');
+    const compValidation = classifyUploadFile(
+      compName,
+      payload.complementaryDocument.mimeType || '',
+      compBuffer.length
+    );
+    if (!compValidation.ok) {
+      throw new TotaliaAnnexError({
+        statusCode: 400,
+        code: 'INVALID_INPUT',
+        message: `Documento complementario inválido: ${compValidation.error}`,
+        retryable: false,
+        attempts: 0,
+      });
+    }
+    compInfo = {
+      cleanName: compName,
+      cleanBase64: compBase64,
+      buffer: compBuffer,
+      kind: compValidation.kind,
+      normalizedMimeType: compValidation.normalizedMimeType,
+      sha256: `sha256:${createHash('sha256').update(compBuffer).digest('hex')}`,
+    };
+  }
+
   let defaultGenerateFn = generateContentFn;
   if (!defaultGenerateFn) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -895,40 +1085,75 @@ export async function interpretNormativeAnnex(
   }
 
   const preWarnings: UninterpretedAnnexItem[] = [];
-  const promptText = buildSystemPrompt(cleanName, payload.userNotes);
+  const promptText = buildSystemPrompt(
+    cleanName,
+    payload.userNotes,
+    compInfo?.cleanName
+  );
 
   // Build multimodal or extracted-text contents depending on upload type
   const parts: Array<
     { text: string } | { inlineData: { data: string; mimeType: string } }
   > = [{ text: promptText }];
 
-  if (validation.kind === 'pdf' || validation.kind === 'image') {
-    parts.push({
-      inlineData: {
-        data: cleanBase64,
-        mimeType: validation.normalizedMimeType,
-      },
-    });
-  } else if (validation.kind === 'excel') {
-    const extracted = extractExcelStructuredText(buffer);
-    preWarnings.push(...extracted.preWarnings);
-    parts.push({
-      text: `CONTENIDO EXTRAÍDO DEL ARCHIVO EXCEL ("${cleanName}"):\n\n${extracted.text}`,
-    });
-  } else if (validation.kind === 'word_docx') {
-    const extracted = await extractDocxStructuredText(buffer);
-    preWarnings.push(...extracted.preWarnings);
-    parts.push({
-      text: `CONTENIDO EXTRAÍDO DEL DOCUMENTO WORD (.docx "${cleanName}"):\n\n${extracted.text}`,
-    });
-  } else if (validation.kind === 'word_doc') {
-    const extracted = extractLegacyDocBestEffort(buffer);
-    preWarnings.push(...extracted.preWarnings);
-    parts.push({
-      text: `CONTENIDO EXTRAÍDO EN MODO COMPATIBILIDAD DE ARCHIVO WORD HEREDADO (.doc "${cleanName}"):\n\n${
-        extracted.text ||
-        '[No fue posible extraer texto legible suficiente del binario .doc.]'
-      }`,
+  const appendDocumentParts = async (doc: {
+    roleHeader: string;
+    fileName: string;
+    kind: AnnexUploadKind;
+    normalizedMimeType: string;
+    cleanBase64: string;
+    buffer: Buffer;
+  }) => {
+    parts.push({ text: `\n=== ${doc.roleHeader}: "${doc.fileName}" ===\n` });
+    if (doc.kind === 'pdf' || doc.kind === 'image') {
+      parts.push({
+        inlineData: {
+          data: doc.cleanBase64,
+          mimeType: doc.normalizedMimeType,
+        },
+      });
+    } else if (doc.kind === 'excel') {
+      const extracted = extractExcelStructuredText(doc.buffer);
+      preWarnings.push(...extracted.preWarnings);
+      parts.push({
+        text: `CONTENIDO EXTRAÍDO DEL ARCHIVO EXCEL ("${doc.fileName}"):\n\n${extracted.text}`,
+      });
+    } else if (doc.kind === 'word_docx') {
+      const extracted = await extractDocxStructuredText(doc.buffer);
+      preWarnings.push(...extracted.preWarnings);
+      parts.push({
+        text: `CONTENIDO EXTRAÍDO DEL DOCUMENTO WORD (.docx "${doc.fileName}"):\n\n${extracted.text}`,
+      });
+    } else if (doc.kind === 'word_doc') {
+      const extracted = extractLegacyDocBestEffort(doc.buffer);
+      preWarnings.push(...extracted.preWarnings);
+      parts.push({
+        text: `CONTENIDO EXTRAÍDO EN MODO COMPATIBILIDAD DE ARCHIVO WORD HEREDADO (.doc "${doc.fileName}"):\n\n${
+          extracted.text ||
+          '[No fue posible extraer texto legible suficiente del binario .doc.]'
+        }`,
+      });
+    }
+  };
+
+  await appendDocumentParts({
+    roleHeader: 'DOCUMENTO 1 [FUENTE OFICIAL — ANEXO NORMATIVO]',
+    fileName: cleanName,
+    kind: validation.kind,
+    normalizedMimeType: validation.normalizedMimeType,
+    cleanBase64,
+    buffer,
+  });
+
+  if (compInfo) {
+    await appendDocumentParts({
+      roleHeader:
+        'DOCUMENTO 2 [ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO — NO REEMPLAZA LA FUENTE OFICIAL]',
+      fileName: compInfo.cleanName,
+      kind: compInfo.kind,
+      normalizedMimeType: compInfo.normalizedMimeType,
+      cleanBase64: compInfo.cleanBase64,
+      buffer: compInfo.buffer,
     });
   }
 
@@ -1166,9 +1391,20 @@ export async function interpretNormativeAnnex(
   const sourceSha256 = `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
 
   return {
+    interpretationScenario: compInfo
+      ? 'B_ANEXO_Y_ANALISIS_INTERNO'
+      : 'A_ANEXO_OFICIAL',
+    sourceRole: 'Anexo normativo oficial',
     sourceFileName: cleanName,
     sourceKind: validation.kind,
     sourceSha256,
+    ...(compInfo
+      ? {
+          complementarySourceFileName: compInfo.cleanName,
+          complementarySourceKind: compInfo.kind,
+          complementarySourceSha256: compInfo.sha256,
+        }
+      : {}),
     summary: parsed.summary || 'Análisis documental completado.',
     confidenceLevel: parsed.confidenceLevel || 'Media',
     detectedDocumentMeta: {
@@ -1187,6 +1423,9 @@ export async function interpretNormativeAnnex(
         parsed.detectedDocumentMeta?.applicableEntityTypes || [],
     },
     suggestedOutputConfig: parsed.suggestedOutputConfig,
+    suggestedSections: Array.isArray(parsed.suggestedSections)
+      ? parsed.suggestedSections
+      : [],
     suggestedFields: parsed.suggestedFields || [],
     suggestedValidations: parsed.suggestedValidations || [],
     deliveryRequirements: parsed.deliveryRequirements
@@ -1220,6 +1459,9 @@ export async function interpretNormativeAnnex(
           evidenceNote: parsed.deliveryRequirements.evidenceNote || '',
         }
       : undefined,
+    documentaryContradictions: Array.isArray(parsed.documentaryContradictions)
+      ? parsed.documentaryContradictions
+      : [],
     uninterpretedItems: combinedUninterpreted,
   };
 }

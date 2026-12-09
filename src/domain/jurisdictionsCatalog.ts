@@ -1,4 +1,4 @@
-import { ReceivingOrganismDefinition } from './types';
+import type { ReceivingOrganismDefinition } from './types.ts';
 
 export type JurisdictionRegion = 'América' | 'Europa' | 'Global';
 

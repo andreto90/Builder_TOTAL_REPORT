@@ -7,7 +7,7 @@ import {
   INITIAL_DATA_CONTRACTS,
   INITIAL_OUTPUT_TYPES,
   INITIAL_REGULATORY_FORMATS,
-} from './seedData';
+} from './seedData.ts';
 import {
   analyzeVersionImpact,
   applyNewBaseToVariant,
@@ -17,7 +17,7 @@ import {
   compareVariantWithBaseVersion,
   generateOutputArtifact,
   validateVariantIntegrity,
-} from './engine';
+} from './engine.ts';
 import {
   classifyIntegrityHash,
   computeCanonicalOutputFingerprint,
@@ -25,29 +25,29 @@ import {
   isValidSha256Digest,
   sha256HexFromBytes,
   verifyBytesAgainstSha256,
-} from './cryptoIntegrity';
+} from './cryptoIntegrity.ts';
 import {
   buildMimeTypeWithCharset,
   encodeTextToPhysicalBytes,
   escapeXmlAttribute,
   escapeXmlText,
   findIllegalXml10Chars,
-} from './physicalEncoding';
+} from './physicalEncoding.ts';
 import {
   ARTIFACTS_STORAGE_KEY,
   CORRUPT_BACKUP_KEY,
   LEGACY_STORAGE_KEY,
   PRIMARY_STORAGE_KEY,
-  StorageLike,
+  type StorageLike,
   loadPersistedConfiguratorState,
   savePersistedConfiguratorState,
-} from './localPersistence';
+} from './localPersistence.ts';
 import {
-  NormativeAnnexInterpretation,
+  type NormativeAnnexInterpretation,
   createNormativeSourceDocFromInterpretation,
   validateAnnexInterpretationPayload,
-} from './annexInterpreterTypes';
-import { ConfiguredOutput, DataContract, ExecutionRun } from './types';
+} from './annexInterpreterTypes.ts';
+import type { ConfiguredOutput, DataContract, ExecutionRun } from './types.ts';
 
 function createMemoryStorage(initial: Record<string, string> = {}): StorageLike & {
   store: Map<string, string>;

@@ -1,9 +1,9 @@
-import {
+import type {
   EntityTypeDefinition,
   RegulatoryFormat,
   TechnicalFamily,
-} from './types';
-import { AMERICAS_AND_EUROPE_COUNTRIES } from './jurisdictionsCatalog';
+} from './types.ts';
+import { AMERICAS_AND_EUROPE_COUNTRIES } from './jurisdictionsCatalog.ts';
 
 interface FormatBlueprint {
   id: string;

@@ -1,4 +1,4 @@
-import {
+import type {
   AttachedOutputSource,
   CatalogSourceFormatEntry,
   ConfiguredOutput,
@@ -34,13 +34,13 @@ import {
   VariantInheritanceSpec,
   VariantIntegrityCheckResult,
   VariantIntegrityIssue,
-} from './types';
-import { AMERICAS_AND_EUROPE_COUNTRIES } from './jurisdictionsCatalog';
+} from './types.ts';
+import { AMERICAS_AND_EUROPE_COUNTRIES } from './jurisdictionsCatalog.ts';
 import {
   computeCanonicalOutputFingerprint,
   formatSha256Digest,
   sha256HexFromBytes,
-} from './cryptoIntegrity';
+} from './cryptoIntegrity.ts';
 import {
   buildMimeTypeWithCharset,
   encodeTextToPhysicalBytes,
@@ -49,7 +49,7 @@ import {
   findIllegalXml10Chars,
   isValidXmlName,
   sanitizeXmlName,
-} from './physicalEncoding';
+} from './physicalEncoding.ts';
 
 export interface FileNameContext {
   entidad: string;
@@ -562,18 +562,25 @@ export function applyDateMask(rawDate: string, mask: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(rawDate.trim());
   if (!match) return rawDate;
   const [, yyyy, mm, dd] = match;
-  switch (mask) {
-    case 'dd-MM-yyyy':
+  const normalizedMask = (mask || '').trim().toUpperCase().replace(/AAAA/g, 'YYYY');
+  switch (normalizedMask) {
+    case 'DD-MM-YYYY':
       return `${dd}-${mm}-${yyyy}`;
-    case 'dd/MM/yyyy':
+    case 'DD/MM/YYYY':
       return `${dd}/${mm}/${yyyy}`;
-    case 'yyyyMMdd':
+    case 'DDMMYYYY':
+      return `${dd}${mm}${yyyy}`;
+    case 'YYYYMMDD':
       return `${yyyy}${mm}${dd}`;
-    case 'yyyy-MM':
+    case 'YYYY/MM/DD':
+      return `${yyyy}/${mm}/${dd}`;
+    case 'YYYY-MM':
       return `${yyyy}-${mm}`;
-    case 'MM/yyyy':
+    case 'YYYYMM':
+      return `${yyyy}${mm}`;
+    case 'MM/YYYY':
       return `${mm}/${yyyy}`;
-    case 'yyyy-MM-dd':
+    case 'YYYY-MM-DD':
     default:
       return `${yyyy}-${mm}-${dd}`;
   }
@@ -4654,14 +4661,35 @@ export function recalculateStructureFieldsForFamily(
   const isTxt = family === 'TXT';
   let cursor = 1;
   return fields.map((f, idx) => {
+    const isLengthPending =
+      (f.length === 0 || f.length === undefined) &&
+      Boolean(f.pendingAttributes?.includes('length'));
+    const defaults = getSmartFieldDefaults(f.dataType, family);
+
+    if (isLengthPending) {
+      return {
+        ...f,
+        order: idx + 1,
+        length: 0,
+        startPosition: undefined,
+        endPosition: undefined,
+        paddingChar: isTxt
+          ? f.paddingChar === 'Ninguno'
+            ? defaults.paddingChar
+            : f.paddingChar
+          : 'Ninguno',
+      };
+    }
+
     const len = Math.max(1, f.length || 1);
     const start = cursor;
-    cursor = start + len;
-    const defaults = getSmartFieldDefaults(f.dataType, family);
+    const end = start + len - 1;
+    cursor = end + 1;
     return {
       ...f,
       order: idx + 1,
       startPosition: start,
+      endPosition: end,
       paddingChar: isTxt
         ? f.paddingChar === 'Ninguno'
           ? defaults.paddingChar

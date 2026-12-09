@@ -1,4 +1,4 @@
-import { RegulatoryFormat, TechnicalFamily } from './types';
+import type { RegulatoryFormat, TechnicalFamily } from './types.ts';
 
 interface ColombiaFormatBlueprint {
   id: string;

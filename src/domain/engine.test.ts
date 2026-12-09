@@ -45,15 +45,15 @@ import {
   compareVariantWithBaseVersion,
   applyNewBaseToVariant,
   isRegulatoryConfiguredOutput,
-} from './engine';
+} from './engine.ts';
 import {
   AMERICAS_AND_EUROPE_COUNTRIES,
   resolveRegulatorsForCountry,
   searchCountryEntries,
   searchRegulatorOptions,
-} from './jurisdictionsCatalog';
+} from './jurisdictionsCatalog.ts';
 import {
-  NormativeAnnexInterpretation,
+  type NormativeAnnexInterpretation,
   applyAcceptedNormativeDiffToRevision,
   buildConfiguredOutputFromInterpretation,
   compareInterpretationWithExistingOutput,
@@ -61,7 +61,7 @@ import {
   mapEvidenceLevelToSupportState,
   resolveCanonicalCountry,
   validateAnnexUploadFile,
-} from './annexInterpreterTypes';
+} from './annexInterpreterTypes.ts';
 import {
   evaluateCatalogImportImpact,
   generateSample152RowsCatalogExcelBuffer,
@@ -70,7 +70,7 @@ import {
   parseDelimitedMatrix,
   parseExcelArrayBuffer,
   parseStructureDefinitionMatrix,
-} from './fileParser';
+} from './fileParser.ts';
 import {
   ENTITY_TYPES_CATALOG,
   INITIAL_ASSOCIATIONS,
@@ -84,8 +84,8 @@ import {
   INITIAL_RECEIVING_ORGANISMS,
   INITIAL_REGULATORY_FORMATS,
   INITIAL_TRANSMISSION_TYPES,
-} from './seedData';
-import { ConfiguredOutput, DataContract, DataContractField, StructureField, TransmissionType } from './types';
+} from './seedData.ts';
+import type { ConfiguredOutput, DataContract, DataContractField, StructureField, TransmissionType } from './types.ts';
 
 test('CSV generation reproduces exact PDF reference row: 31-10-2026;000123;Ana Pérez;1234,50 when 2026-10 batch is selected', () => {
   const csvOutput = {

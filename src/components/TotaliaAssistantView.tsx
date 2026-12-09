@@ -51,6 +51,9 @@ export const TotaliaAssistantView: React.FC = () => {
 
   const handleConfirmScenarioA = (payload: ScenarioANewNormConfirmPayload) => {
     const registeredDoc = registerNormativeSourceDoc(payload.normativeSourceDoc);
+    const registeredComplementaryDoc = payload.applied.complementarySourceDoc
+      ? registerNormativeSourceDoc(payload.applied.complementarySourceDoc)
+      : undefined;
     if (payload.newOrganismToRegister) {
       addReceivingOrganism(payload.newOrganismToRegister);
     }
@@ -58,12 +61,18 @@ export const TotaliaAssistantView: React.FC = () => {
       createRegulatoryFormat(payload.newFormatToRegister);
     }
 
+    const combinedSourceIds = Array.from(
+      new Set([
+        ...(payload.applied.draft.sourceDocIds || []),
+        registeredDoc.id,
+        ...(registeredComplementaryDoc ? [registeredComplementaryDoc.id] : []),
+      ])
+    );
+
     const draftOutput = {
       ...payload.applied.draft,
       status: 'Borrador' as const,
-      sourceDocIds: Array.from(
-        new Set([...(payload.applied.draft.sourceDocIds || []), registeredDoc.id])
-      ),
+      sourceDocIds: combinedSourceIds,
       fields: payload.applied.draft.fields.map((f) => ({
         ...f,
         sourceDocId: f.sourceDocId || registeredDoc.id,
@@ -78,6 +87,9 @@ export const TotaliaAssistantView: React.FC = () => {
     setShowAnnexPanel(false);
 
     const registeredParts: string[] = [`Documento ${registeredDoc.id}`];
+    if (registeredComplementaryDoc) {
+      registeredParts.push(`Complemento ${registeredComplementaryDoc.id}`);
+    }
     if (payload.newOrganismToRegister) {
       registeredParts.push(`Organismo "${payload.newOrganismToRegister.name}"`);
     }

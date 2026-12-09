@@ -1,4 +1,4 @@
-import {
+import type {
   CatalogSourceFormatEntry,
   ConfiguredOutput,
   DaqueFormatProfile,
@@ -14,12 +14,12 @@ import {
   RegulatoryFormat,
   TotaliaSuggestion,
   TransmissionType,
-} from './types';
+} from './types.ts';
 import {
   AMERICAS_EUROPE_ENTITY_TYPES,
   AMERICAS_EUROPE_REGULATORY_FORMATS,
-} from './americasEuropeFormats';
-import { COLOMBIA_EXTENDED_FORMATS } from './colombiaExtendedFormats';
+} from './americasEuropeFormats.ts';
+import { COLOMBIA_EXTENDED_FORMATS } from './colombiaExtendedFormats.ts';
 
 export const INITIAL_OUTPUT_TYPES: OutputType[] = [
   {

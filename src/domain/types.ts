@@ -24,6 +24,36 @@ export type EvidenceSupportState =
   | 'Requiere confirmación'
   | 'Fuentes en conflicto';
 
+export type FieldEvidenceLevel = 'Explícito' | 'Inferido' | 'Contradictorio' | 'Pendiente';
+
+export type NormativeDocumentRole =
+  | 'Anexo normativo oficial'
+  | 'Análisis regulatorio interno';
+
+export type FieldConfirmationState =
+  | 'Confirmado'
+  | 'Pendiente de confirmación'
+  | 'Pendiente de definición';
+
+export interface FieldEvidenceEntry {
+  sourceDocId: string;
+  sourceFileName: string;
+  sourceRole: NormativeDocumentRole;
+  evidenceLevel: FieldEvidenceLevel;
+  documentLocation?: string;
+  evidenceNote: string;
+}
+
+export interface OutputSectionDefinition {
+  id: string;
+  recordSection: 'Cabecera' | 'Detalle' | 'Cierre / Totales' | 'Nodo raíz / Hecho';
+  recordTypeCode?: string;
+  name: string;
+  order: number;
+  description?: string;
+  isNormativeProtected?: boolean;
+}
+
 export type TransformationKind =
   | 'Directo'
   | 'Constante'
@@ -149,8 +179,11 @@ export interface StructureField {
   label: string;
   description: string;
   recordSection: 'Cabecera' | 'Detalle' | 'Cierre / Totales' | 'Nodo raíz / Hecho';
+  sectionId?: string;
+  recordTypeCode?: string;
   parentId?: string;
   order: number;
+  normativeOrder?: number;
   dataType: 'Texto' | 'Entero' | 'Decimal' | 'Fecha' | 'Booleano' | 'Catálogo' | 'Registro / Grupo';
   physicalType: string;
   length: number;
@@ -160,16 +193,26 @@ export interface StructureField {
   required: boolean;
   nullable: boolean;
   startPosition?: number;
+  endPosition?: number;
   formatMask: string;
+  allowedValues?: string[];
+  allowedValuesNote?: string;
   defaultValue: string;
   paddingChar: ' ' | '0' | 'Ninguno';
   alignment: 'Izquierda' | 'Derecha';
   overflowRule: 'Bloquear con error' | 'No aplicable';
   protectionClass: PropertyProtectionClass;
+  protectedAttributes?: string[];
+  normativeProtectionReason?: string;
   evidenceState: EvidenceSupportState;
+  evidenceLevel?: FieldEvidenceLevel;
   evidenceSourceRef: string;
   sourceDocId?: string;
+  sourceRole?: NormativeDocumentRole;
   documentLocation?: string;
+  evidenceSources?: FieldEvidenceEntry[];
+  confirmationState?: FieldConfirmationState;
+  pendingAttributes?: string[];
   // Family specific metadata
   xmlNodeKind?: 'Elemento' | 'Atributo';
   avroLogicalType?: string;
@@ -209,9 +252,13 @@ export interface OutputValidationRule {
   diagnosticMessage: string;
   enabled: boolean;
   evidenceState?: EvidenceSupportState;
+  evidenceLevel?: FieldEvidenceLevel;
   evidenceSourceRef?: string;
   sourceDocId?: string;
+  sourceRole?: NormativeDocumentRole;
   documentLocation?: string;
+  confirmationState?: FieldConfirmationState;
+  normativeProtectionReason?: string;
 }
 
 export interface PackageMemberRole {
@@ -243,6 +290,8 @@ export interface NormativeSourceDoc {
   registeredBy?: string;
   hashVerificationStatus?: IntegrityHashStatus;
   isPreloadedDemo?: boolean;
+  sourceRole?: NormativeDocumentRole;
+  complementaryOfDocId?: string;
 }
 
 export type FileEncoding = 'UTF-8' | 'UTF-8 con BOM' | 'ISO-8859-1' | 'Binario';
@@ -514,6 +563,7 @@ export interface ConfiguredOutput {
   sourceCatalogEntryId?: string;
   selectedSourceExecutionId?: string;
   attachedSources?: AttachedOutputSource[];
+  sections?: OutputSectionDefinition[];
   fields: StructureField[];
   // Etapa 5: Reglas y controles de salida
   validationRules: OutputValidationRule[];

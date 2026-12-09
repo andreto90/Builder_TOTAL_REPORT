@@ -1,4 +1,4 @@
-import { FileEncoding } from './types';
+import type { FileEncoding } from './types.ts';
 
 export interface IncompatibleEncodingChar {
   char: string;

@@ -348,3 +348,70 @@ test('interpretNormativeAnnex rejects malformed or schema-violating Gemini paylo
     }
   );
 });
+
+test('interpretNormativeAnnex Scenario B computes independent 64-hex SHA-256 for official annex and complementary internal analysis document', async () => {
+  const compBytes = Buffer.from('%PDF-1.4\n% Complementary internal regulatory analysis\n%%EOF\n', 'utf8');
+  const compBase64 = compBytes.toString('base64');
+  const expectedCompSha = `sha256:${createHash('sha256').update(compBytes).digest('hex')}`;
+  let capturedPromptText = '';
+
+  const result = await interpretNormativeAnnex(
+    {
+      fileName: 'anexo_oficial_sfc.pdf',
+      mimeType: 'application/pdf',
+      base64Data: SAMPLE_PDF_BASE64,
+      complementaryDocument: {
+        fileName: 'analisis_interno_mary.pdf',
+        mimeType: 'application/pdf',
+        base64Data: compBase64,
+        label: 'Análisis regulatorio interno',
+      },
+    },
+    {
+      generateContentFn: async (req) => {
+        const parts = (req as { parts?: Array<{ text?: string }> }).parts || [];
+        capturedPromptText = parts
+          .map((p) => (typeof p === 'string' ? p : p?.text || ''))
+          .join('\n');
+        return { text: makeValidGeminiPayload() };
+      },
+    }
+  );
+
+  assert.equal(result.interpretationScenario, 'B_ANEXO_Y_ANALISIS_INTERNO');
+  assert.equal(result.sourceSha256, EXPECTED_FULL_SHA256);
+  assert.equal(result.complementarySourceSha256, expectedCompSha);
+  assert.notEqual(result.sourceSha256, result.complementarySourceSha256);
+  assert.equal(result.complementarySourceFileName, 'analisis_interno_mary.pdf');
+  assert.match(capturedPromptText, /DOCUMENTO 1 \[FUENTE OFICIAL — ANEXO NORMATIVO\]/);
+  assert.match(capturedPromptText, /DOCUMENTO 2 \[ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO/);
+});
+
+test('interpretNormativeAnnex rejects unsupported complementary document extension with 400 INVALID_INPUT', async () => {
+  await assert.rejects(
+    async () => {
+      await interpretNormativeAnnex(
+        {
+          fileName: 'anexo_oficial_sfc.pdf',
+          mimeType: 'application/pdf',
+          base64Data: SAMPLE_PDF_BASE64,
+          complementaryDocument: {
+            fileName: 'script_malicioso.exe',
+            mimeType: 'application/octet-stream',
+            base64Data: Buffer.from('MZ').toString('base64'),
+          },
+        },
+        {
+          generateContentFn: async () => ({ text: makeValidGeminiPayload() }),
+        }
+      );
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof TotaliaAnnexError);
+      assert.equal(err.statusCode, 400);
+      assert.equal(err.code, 'INVALID_INPUT');
+      return true;
+    }
+  );
+});
+
