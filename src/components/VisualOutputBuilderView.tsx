@@ -85,7 +85,9 @@ import {
 import { VisualOutputDiagrammer } from './diagrammer/VisualOutputDiagrammer';
 import type { VisualDiagrammerSessionOutput } from '../domain/visualDiagrammerEngine';
 import {
+  findTxtPositionalOverlapsBySection,
   propagateFieldRenameToDraft,
+  recalculateTxtPositionsBySection,
   reconcileConfirmedStructureDraft,
   reconcileSectionsWithFields,
   type DiagrammerConfirmResult,
@@ -768,29 +770,22 @@ export const VisualOutputBuilderView: React.FC = () => {
     });
 
     if (selectedOutputType.family === 'TXT') {
-      const sorted = [...draft.fields].sort(
-        (a, b) => (a.startPosition || 0) - (b.startPosition || 0)
-      );
-      for (let i = 0; i < sorted.length - 1; i++) {
-        const cur = sorted[i];
-        const next = sorted[i + 1];
-        const curEnd = (cur.startPosition || 1) + Math.max(1, cur.length) - 1;
-        if (curEnd >= (next.startPosition || 1)) {
-          issues.push({
-            id: `DIAG-OVERLAP-${cur.id}-${next.id}`,
-            severity: 'Bloqueante',
-            step: 2,
-            fieldId: next.id,
-            fieldTechnicalName: next.technicalName,
-            title: `Solapamiento de posiciones entre "${cur.technicalName}" y "${next.technicalName}"`,
-            location: `Paso 2 · Posición fija (${curEnd} >= ${next.startPosition || 1})`,
-            cause: `El campo "${cur.technicalName}" termina en posición ${curEnd} y el siguiente inicia antes (${next.startPosition || 1}).`,
-            consequence: 'Generará registros deformados en archivos de ancho fijo que corromperán la lectura de los datos.',
-            action: 'Pulse "Recalcular posiciones TXT automáticamente" en el Paso 2.',
-            howToFix:
-              'En el Paso 2, pulse "Recalcular posiciones TXT automáticamente" para alinear las posiciones consecutivamente sin cruces.',
-          });
-        }
+      const overlaps = findTxtPositionalOverlapsBySection(draft.fields);
+      for (const ov of overlaps) {
+        issues.push({
+          id: `DIAG-OVERLAP-${ov.prevField.id}-${ov.nextField.id}`,
+          severity: 'Bloqueante',
+          step: 2,
+          fieldId: ov.nextField.id,
+          fieldTechnicalName: ov.nextField.technicalName,
+          title: `Solapamiento de posiciones entre "${ov.prevField.technicalName}" y "${ov.nextField.technicalName}" (${ov.section})`,
+          location: `Paso 2 · ${ov.section} · Posición fija (${ov.prevEnd} >= ${ov.nextStart})`,
+          cause: `En la sección "${ov.section}", el campo "${ov.prevField.technicalName}" termina en posición ${ov.prevEnd} y el siguiente inicia antes (${ov.nextStart}).`,
+          consequence: 'Generará registros deformados en archivos de ancho fijo que corromperán la lectura de los datos.',
+          action: 'Pulse "Recalcular posiciones TXT automáticamente" en el Paso 2.',
+          howToFix:
+            'En el Paso 2, pulse "Recalcular posiciones TXT automáticamente" para alinear las posiciones consecutivamente por sección sin cruces.',
+        });
       }
     }
 
@@ -1120,19 +1115,8 @@ export const VisualOutputBuilderView: React.FC = () => {
   };
 
   // Field Manipulation Helpers
-  const recalculateTxtPositions = (fields: StructureField[]): StructureField[] => {
-    let cursor = 1;
-    return fields.map((f, idx) => {
-      const len = Math.max(1, f.length || 1);
-      const start = cursor;
-      cursor = start + len;
-      return {
-        ...f,
-        order: idx + 1,
-        startPosition: start,
-      };
-    });
-  };
+  const recalculateTxtPositions = (fields: StructureField[]): StructureField[] =>
+    recalculateTxtPositionsBySection(fields);
 
   const handleUpdateField = (fieldId: string, patch: Partial<StructureField>) => {
     if (isImmutable) return;
@@ -1213,9 +1197,12 @@ export const VisualOutputBuilderView: React.FC = () => {
   const handleAddField = () => {
     if (isImmutable) return;
     const nextOrder = draft.fields.length + 1;
-    const lastField = draft.fields[draft.fields.length - 1];
-    const startPos = lastField
-      ? (lastField.startPosition || 1) + Math.max(1, lastField.length)
+    const detailSectionFields = draft.fields.filter(
+      (f) => (f.recordSection || 'Detalle') === 'Detalle'
+    );
+    const lastDetailField = detailSectionFields[detailSectionFields.length - 1];
+    const startPos = lastDetailField
+      ? (lastDetailField.startPosition || 1) + Math.max(1, lastDetailField.length)
       : 1;
     const defaultLength = 15;
     const defaultUnit =
@@ -1273,9 +1260,13 @@ export const VisualOutputBuilderView: React.FC = () => {
   const handleDuplicateField = (field: StructureField) => {
     if (isImmutable) return;
     const nextOrder = draft.fields.length + 1;
-    const lastField = draft.fields[draft.fields.length - 1];
-    const startPos = lastField
-      ? (lastField.startPosition || 1) + Math.max(1, lastField.length)
+    const targetSec = field.recordSection || 'Detalle';
+    const sameSectionFields = draft.fields.filter(
+      (f) => (f.recordSection || 'Detalle') === targetSec
+    );
+    const lastFieldInSection = sameSectionFields[sameSectionFields.length - 1];
+    const startPos = lastFieldInSection
+      ? (lastFieldInSection.startPosition || 1) + Math.max(1, lastFieldInSection.length)
       : 1;
     const duplicated: StructureField = {
       ...field,
@@ -3362,41 +3353,55 @@ export const VisualOutputBuilderView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-1 pt-1">
-                {draft.fields.map((f, idx) => {
-                  const prevField = idx > 0 ? draft.fields[idx - 1] : null;
-                  const prevEnd = prevField
-                    ? (prevField.startPosition || 1) + Math.max(1, prevField.length) - 1
-                    : 0;
-                  const curStart = f.startPosition || 1;
-                  const curEnd = curStart + Math.max(1, f.length) - 1;
-                  const hasOverlap = prevField && prevEnd >= curStart;
-                  const isInvalidLen = !f.length || f.length <= 0;
+              {(() => {
+                const sectionOverlapIds = new Set(
+                  findTxtPositionalOverlapsBySection(draft.fields).map(
+                    (ov) => ov.nextField.id
+                  )
+                );
+                const hasMultipleSections =
+                  new Set(draft.fields.map((fld) => fld.recordSection || 'Detalle')).size >
+                  1;
 
-                  return (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setSelectedFieldId(f.id)}
-                      className={`px-2.5 py-1.5 rounded border text-left transition-all cursor-pointer ${
-                        selectedField?.id === f.id
-                          ? 'ring-2 ring-[#1E4E8C] bg-blue-50 border-[#1E4E8C]'
-                          : hasOverlap || isInvalidLen
-                          ? 'bg-rose-50 border-rose-400 text-rose-950'
-                          : 'bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="font-mono text-[10px] font-bold text-[#1E4E8C]">
-                        [{curStart}..{curEnd}] ({f.length}{' '}
-                        {f.lengthUnit === 'Bytes' ? 'bytes' : 'car.'})
-                      </div>
-                      <div className="text-[11px] font-semibold truncate max-w-[140px]">
-                        {f.technicalName}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+                return (
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {draft.fields.map((f) => {
+                      const curStart = f.startPosition || 1;
+                      const curEnd = curStart + Math.max(1, f.length) - 1;
+                      const hasOverlap = sectionOverlapIds.has(f.id);
+                      const isInvalidLen = !f.length || f.length <= 0;
+
+                      return (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setSelectedFieldId(f.id)}
+                          className={`px-2.5 py-1.5 rounded border text-left transition-all cursor-pointer ${
+                            selectedField?.id === f.id
+                              ? 'ring-2 ring-[#1E4E8C] bg-blue-50 border-[#1E4E8C]'
+                              : hasOverlap || isInvalidLen
+                              ? 'bg-rose-50 border-rose-400 text-rose-950'
+                              : 'bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100'
+                          }`}
+                        >
+                          {hasMultipleSections && (
+                            <div className="text-[9px] font-semibold uppercase tracking-wide text-slate-500">
+                              {f.recordSection || 'Detalle'}
+                            </div>
+                          )}
+                          <div className="font-mono text-[10px] font-bold text-[#1E4E8C]">
+                            [{curStart}..{curEnd}] ({f.length}{' '}
+                            {f.lengthUnit === 'Bytes' ? 'bytes' : 'car.'})
+                          </div>
+                          <div className="text-[11px] font-semibold truncate max-w-[140px]">
+                            {f.technicalName}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           )}
 

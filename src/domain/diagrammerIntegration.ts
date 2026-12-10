@@ -921,3 +921,78 @@ export function compareNormativeContinuity(params: {
     summary,
   };
 }
+
+export interface TxtSectionOverlap {
+  section: StructureField['recordSection'] | string;
+  prevField: StructureField;
+  nextField: StructureField;
+  prevEnd: number;
+  nextStart: number;
+}
+
+/**
+ * Detects positional overlaps within each independent TXT recordSection
+ * (e.g. Cabecera vs Detalle vs Cierre) so multi-section records starting at pos 1
+ * never raise false cross-section overlaps.
+ */
+export function findTxtPositionalOverlapsBySection(
+  fields: StructureField[]
+): TxtSectionOverlap[] {
+  const overlaps: TxtSectionOverlap[] = [];
+  const fieldsBySection = new Map<string, StructureField[]>();
+
+  for (const field of fields) {
+    const sec = field.recordSection || 'Detalle';
+    const list = fieldsBySection.get(sec) || [];
+    list.push(field);
+    fieldsBySection.set(sec, list);
+  }
+
+  for (const [section, secFields] of fieldsBySection.entries()) {
+    const sorted = [...secFields].sort(
+      (a, b) => (a.startPosition || 0) - (b.startPosition || 0)
+    );
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const prevField = sorted[i];
+      const nextField = sorted[i + 1];
+      const prevStart = prevField.startPosition || 1;
+      const prevEnd = prevStart + Math.max(1, prevField.length || 1) - 1;
+      const nextStart = nextField.startPosition || 1;
+      if (prevEnd >= nextStart) {
+        overlaps.push({
+          section,
+          prevField,
+          nextField,
+          prevEnd,
+          nextStart,
+        });
+      }
+    }
+  }
+
+  return overlaps;
+}
+
+/**
+ * Recalculates fixed-width TXT startPosition & endPosition sequentially within each
+ * independent recordSection (starting each record type at position 1).
+ */
+export function recalculateTxtPositionsBySection(
+  fields: StructureField[]
+): StructureField[] {
+  const cursorBySection = new Map<string, number>();
+  return fields.map((f, idx) => {
+    const sec = f.recordSection || 'Detalle';
+    const len = Math.max(1, f.length || 1);
+    const start = cursorBySection.get(sec) ?? 1;
+    const end = start + len - 1;
+    cursorBySection.set(sec, end + 1);
+    return {
+      ...f,
+      order: idx + 1,
+      startPosition: start,
+      endPosition: end,
+    };
+  });
+}
+

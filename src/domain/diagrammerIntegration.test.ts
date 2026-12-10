@@ -1111,3 +1111,45 @@ test('11. Continuidad normativa: compareNormativeContinuity valida 7/7 campos, e
   assert.equal(leakedReport.intact, false);
   assert.equal(leakedReport.genericTemplateDetected, true);
 });
+
+test('12. Multi-sección TXT: no genera falsos solapamientos entre Cabecera/Detalle y recalcula posiciones independientes por sección', async () => {
+  const {
+    findTxtPositionalOverlapsBySection,
+    recalculateTxtPositionsBySection,
+  } = await import('./diagrammerIntegration.ts');
+  const { validateFixedWidthStructure } = await import('./engine.ts');
+
+  const accepted = buildAcceptedAnnexDraft();
+  assert.equal(
+    findTxtPositionalOverlapsBySection(accepted.fields).length,
+    0,
+    'Cabecera [1..33] y Detalle [1..42] no deben generar solapamientos entre secciones'
+  );
+  assert.equal(
+    validateFixedWidthStructure(accepted.fields).filter((f) => f.severity === 'Bloqueante').length,
+    0,
+    'validateFixedWidthStructure no debe reportar solapamientos bloqueantes entre secciones distintas'
+  );
+
+  // Recalculate keeps Detalle starting at pos 1 even after Cabecera [1..33]
+  const recalculated = recalculateTxtPositionsBySection(accepted.fields);
+  const firstCab = recalculated.find((f) => f.recordSection === 'Cabecera')!;
+  const firstDet = recalculated.find((f) => f.recordSection === 'Detalle')!;
+  assert.equal(firstCab.startPosition, 1);
+  assert.equal(firstDet.startPosition, 1);
+
+  // Real intra-section overlap inside Cabecera MUST still be detected
+  const intraOverlap = accepted.fields.map((f) =>
+    f.recordSection === 'Cabecera' && f.order === 2 ? { ...f, startPosition: 2 } : f
+  );
+  const detected = findTxtPositionalOverlapsBySection(intraOverlap);
+  assert.equal(detected.length, 1);
+  assert.equal(detected[0].section, 'Cabecera');
+  assert.equal(
+    validateFixedWidthStructure(intraOverlap).some(
+      (f) => f.code === 'CES-TXT-001' && f.location.includes('Cabecera')
+    ),
+    true
+  );
+});
+

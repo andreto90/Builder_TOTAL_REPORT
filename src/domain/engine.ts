@@ -1342,45 +1342,57 @@ export function escapeCsvCell(
 }
 
 /**
- * Validates fixed-width TXT fields for position overlaps and unauthorized gaps.
+ * Validates fixed-width TXT fields for position overlaps and unauthorized gaps per recordSection.
  */
 export function validateFixedWidthStructure(fields: StructureField[]): ExecutionFinding[] {
   const findings: ExecutionFinding[] = [];
-  const detailFields = fields
-    .filter((f) => f.recordSection === 'Detalle' && f.startPosition !== undefined)
-    .sort((a, b) => (a.startPosition ?? 0) - (b.startPosition ?? 0));
+  const fieldsBySection = new Map<string, StructureField[]>();
 
-  let expectedNextPos = 1;
-  for (let i = 0; i < detailFields.length; i++) {
-    const f = detailFields[i];
-    const start = f.startPosition ?? expectedNextPos;
-    const end = start + f.length - 1;
+  for (const f of fields) {
+    if (f.startPosition === undefined) continue;
+    const sec = f.recordSection || 'Detalle';
+    const list = fieldsBySection.get(sec) || [];
+    list.push(f);
+    fieldsBySection.set(sec, list);
+  }
 
-    if (i > 0 && start < expectedNextPos) {
-      const prev = detailFields[i - 1];
-      findings.push({
-        id: `F-POS-OVERLAP-${f.id}`,
-        code: 'CES-TXT-001',
-        layer: 'Diseño y estructura',
-        severity: 'Bloqueante',
-        location: `Registro Detalle · Campo ${f.technicalName} (Pos ${start}..${end})`,
-        fieldTechnicalName: f.technicalName,
-        description: `Superposición de posiciones en ancho fijo: "${f.technicalName}" inicia en posición ${start}, pero "${prev.technicalName}" termina en ${expectedNextPos - 1}.`,
-        suggestedAction: `Ajuste la posición inicial de "${f.technicalName}" a ${expectedNextPos} o reduzca la longitud de "${prev.technicalName}".`,
-      });
-    } else if (i > 0 && start > expectedNextPos) {
-      findings.push({
-        id: `F-POS-GAP-${f.id}`,
-        code: 'CES-TXT-002',
-        layer: 'Diseño y estructura',
-        severity: 'Advertencia',
-        location: `Registro Detalle · Posiciones ${expectedNextPos}..${start - 1}`,
-        fieldTechnicalName: f.technicalName,
-        description: `Vacío de posición no declarado entre posición ${expectedNextPos} y ${start - 1} antes de "${f.technicalName}".`,
-        suggestedAction: 'Agregue un campo de relleno explícito (filler) o alinee las posiciones consecutivamente.',
-      });
+  for (const [sectionName, secFields] of fieldsBySection.entries()) {
+    const ordered = [...secFields].sort(
+      (a, b) => (a.startPosition ?? 0) - (b.startPosition ?? 0)
+    );
+
+    let expectedNextPos = 1;
+    for (let i = 0; i < ordered.length; i++) {
+      const f = ordered[i];
+      const start = f.startPosition ?? expectedNextPos;
+      const end = start + f.length - 1;
+
+      if (i > 0 && start < expectedNextPos) {
+        const prev = ordered[i - 1];
+        findings.push({
+          id: `F-POS-OVERLAP-${f.id}`,
+          code: 'CES-TXT-001',
+          layer: 'Diseño y estructura',
+          severity: 'Bloqueante',
+          location: `Registro ${sectionName} · Campo ${f.technicalName} (Pos ${start}..${end})`,
+          fieldTechnicalName: f.technicalName,
+          description: `Superposición de posiciones en ancho fijo (${sectionName}): "${f.technicalName}" inicia en posición ${start}, pero "${prev.technicalName}" termina en ${expectedNextPos - 1}.`,
+          suggestedAction: `Ajuste la posición inicial de "${f.technicalName}" a ${expectedNextPos} o reduzca la longitud de "${prev.technicalName}".`,
+        });
+      } else if (i > 0 && start > expectedNextPos) {
+        findings.push({
+          id: `F-POS-GAP-${f.id}`,
+          code: 'CES-TXT-002',
+          layer: 'Diseño y estructura',
+          severity: 'Advertencia',
+          location: `Registro ${sectionName} · Posiciones ${expectedNextPos}..${start - 1}`,
+          fieldTechnicalName: f.technicalName,
+          description: `Vacío de posición no declarado en ${sectionName} entre posición ${expectedNextPos} y ${start - 1} antes de "${f.technicalName}".`,
+          suggestedAction: 'Agregue un campo de relleno explícito (filler) o alinee las posiciones consecutivamente.',
+        });
+      }
+      expectedNextPos = end + 1;
     }
-    expectedNextPos = end + 1;
   }
 
   return findings;
