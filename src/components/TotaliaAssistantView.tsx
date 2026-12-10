@@ -102,9 +102,9 @@ export const TotaliaAssistantView: React.FC = () => {
 
     notify(
       'success',
-      `Incorporación normativa confirmada en Borrador: ${registeredParts.join(' · ')}. Continúe la revisión en el Diseñador.`
+      `Incorporación normativa confirmada en Borrador: ${registeredParts.join(' · ')}. Abierta en el Diagramador visual.`
     );
-    openOutputInBuilder(draftOutput.id, 1);
+    openOutputInBuilder(draftOutput.id, 2);
   };
 
   const handleConfirmScenarioB = (payload: ScenarioBUpdateRevisionConfirmPayload) => {

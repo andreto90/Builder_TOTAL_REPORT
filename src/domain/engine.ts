@@ -4710,8 +4710,9 @@ export function buildQuickOutputDefaults(params: {
   regulator?: string;
   jurisdiction?: ConfiguredOutput['jurisdiction'];
   description?: string;
-  starterMode?: 'single' | 'five';
+  starterMode?: 'single' | 'five' | 'empty';
   customFields?: StructureField[];
+  preserveExplicitPositions?: boolean;
   responsibleUser: string;
   defaultContractId?: string;
   defaultChannelId?: string;
@@ -4976,9 +4977,24 @@ export function buildQuickOutputDefaults(params: {
           },
         ];
 
+  const hasExplicitPositions = Boolean(
+    customFields &&
+      customFields.some(
+        (f) => typeof f.startPosition === 'number' && typeof f.endPosition === 'number'
+      )
+  );
+
   const fields =
-    customFields && customFields.length > 0
-      ? recalculateStructureFieldsForFamily(customFields, outputType.family)
+    customFields !== undefined
+      ? customFields.length === 0
+        ? starterMode === 'empty'
+          ? []
+          : starterFields
+        : params.preserveExplicitPositions || hasExplicitPositions
+        ? customFields.map((f, idx) => ({ ...f, order: idx + 1 }))
+        : recalculateStructureFieldsForFamily(customFields, outputType.family)
+      : starterMode === 'empty'
+      ? []
       : starterFields;
 
   const basePattern = `{entidad}_${cleanCode}_{periodo}_v{version}`;

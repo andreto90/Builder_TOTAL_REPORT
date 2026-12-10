@@ -2405,9 +2405,11 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>
-                    {onConfirmScenarioANewNorm
-                      ? 'Confirmar e incorporar en Borrador'
-                      : 'Aplicar configuración aceptada'}
+                    {interpretation.suggestedFields.length === 0
+                      ? 'Continuar al diagnóstico (0 campos detectados)'
+                      : onConfirmScenarioANewNorm
+                      ? `Confirmar e incorporar ${acceptedFieldIndices.length} campo(s) en Borrador`
+                      : `Aplicar ${acceptedFieldIndices.length} campo(s) interpretado(s)`}
                   </span>
                 </button>
               )}

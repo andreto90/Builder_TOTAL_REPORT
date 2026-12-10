@@ -10,10 +10,29 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveServerPort(isProd: boolean): number {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--port' && argv[i + 1]) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  if (isProd) {
+    const envPort = Number(process.env.PORT);
+    if (Number.isInteger(envPort) && envPort > 0) return envPort;
+  }
+  return 3000;
+}
+
 async function startServer() {
   const app = express();
-  const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
+  const port = resolveServerPort(isProd);
 
   app.use(express.json({ limit: '45mb' }));
 

@@ -188,6 +188,10 @@ interface ConfiguratorContextValue {
   preselectedAssocOutputId: string | null;
   setPreselectedAssocOutputId: (id: string | null) => void;
   saveConfiguredOutput: (updated: ConfiguredOutput, silent?: boolean) => boolean;
+  confirmAndPersistOutput: (
+    updated: ConfiguredOutput,
+    auditSummary?: string
+  ) => { ok: boolean; error?: string; persistedOutput?: ConfiguredOutput };
   deleteConfiguredOutput: (outputId: string) => boolean;
   createNewRevisionFromOutput: (baseOutputId: string, justification: string) => ConfiguredOutput | null;
   deriveVariantFromOutput: (baseOutputId: string, newCode: string, newName: string) => ConfiguredOutput | null;
@@ -1123,6 +1127,132 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
       );
     }
     return true;
+  };
+
+  const confirmAndPersistOutput = (
+    updated: ConfiguredOutput,
+    auditSummary?: string
+  ): { ok: boolean; error?: string; persistedOutput?: ConfiguredOutput } => {
+    const nowDate = getNowDate();
+    const existing = configuredOutputs.find((o) => o.id === updated.id);
+    if (existing && (existing.status === 'Publicada' || existing.status === 'Aprobada')) {
+      const msg = `La salida ${existing.code} v${existing.version} está en estado "${existing.status}" y es inmutable. Cree una nueva revisión en borrador para realizar cambios.`;
+      notify('error', msg);
+      return { ok: false, error: msg };
+    }
+
+    let resolvedVariantInheritance = updated.variantInheritance;
+    let resolvedBaseVersion = updated.baseOutputVersion;
+    if (updated.derivationType === 'Variante autorizada') {
+      const baseId = updated.variantInheritance?.baseOutputId || updated.baseOutputId;
+      const baseOutput = baseId ? configuredOutputs.find((o) => o.id === baseId) : undefined;
+
+      const integrityCheck = validateVariantIntegrity(updated, configuredOutputs, outputTypes);
+      if (integrityCheck.hasCycle) {
+        const msg =
+          integrityCheck.issues.find((i) => i.code === 'CYCLE_DETECTED')?.message ||
+          'Ciclo de dependencia detectado en la herencia de la variante.';
+        notify('error', msg);
+        return { ok: false, error: msg };
+      }
+
+      const normCheck = validateVariantNormativeProtection({
+        candidateOutput: updated,
+        baseOutput,
+        previousVariant: existing,
+      });
+      if (!normCheck.allowed) {
+        const msg = `${normCheck.summary} ${normCheck.violations[0]?.requiredProcedure || ''}`.trim();
+        notify('error', msg);
+        return { ok: false, error: msg };
+      }
+
+      if (baseOutput) {
+        resolvedBaseVersion = resolvedBaseVersion || baseOutput.version;
+        resolvedVariantInheritance = buildVariantInheritanceSpec(
+          baseOutput,
+          updated,
+          updated.variantInheritance?.derivedAt
+        );
+      }
+    }
+
+    const syncedMembers = updated.composition.packageMembers.map((m) =>
+      m.role === 'Principal'
+        ? {
+            ...m,
+            fileNamePattern: `${updated.composition.fileNamePattern.replace(
+              new RegExp(`\\.${updated.composition.extension}$`, 'i'),
+              ''
+            )}.${updated.composition.extension}`,
+          }
+        : m
+    );
+
+    const normalizedDraft: ConfiguredOutput = {
+      ...updated,
+      baseOutputVersion: resolvedBaseVersion,
+      variantInheritance: resolvedVariantInheritance,
+      updatedAt: nowDate,
+      composition: {
+        ...updated.composition,
+        packageMembers: syncedMembers,
+      },
+    };
+    const normalized: ConfiguredOutput = {
+      ...normalizedDraft,
+      fingerprint: computeCanonicalOutputFingerprint(normalizedDraft),
+    };
+
+    const nextConfiguredOutputs = existing
+      ? configuredOutputs.map((o) => (o.id === normalized.id ? normalized : o))
+      : [normalized, ...configuredOutputs];
+
+    // Synchronous persistence verification against PRIMARY_STORAGE_KEY before clearing working copy
+    const persistResult = savePersistedConfiguratorState(
+      localStorage,
+      {
+        outputTypes,
+        configuredOutputs: nextConfiguredOutputs,
+        dataContracts,
+        catalogSourceFormats,
+        regulatoryFormats,
+        receivingOrganisms,
+        associations,
+        environmentDeployments,
+        totaliaSuggestions,
+        executionRuns,
+        normativeSources,
+      },
+      { blockOverwrite: blockStorageOverwriteRef.current }
+    );
+
+    if (!persistResult.ok) {
+      const errMsg = persistResult.skippedDueToGuard
+        ? 'Persistencia bloqueada por respaldo de datos corruptos pendiente de revisión. Exporte o limpie el respaldo antes de sobrescribir; sus cambios del diagramador se conservan en pantalla.'
+        : persistResult.issue?.message ||
+          'No se pudo persistir la estructura en almacenamiento local. Sus cambios del diagramador se conservan sin pérdida.';
+      if (persistResult.issue) {
+        setPersistenceIssue(persistResult.issue);
+      }
+      notify('error', errMsg);
+      return { ok: false, error: errMsg };
+    }
+
+    setConfiguredOutputs(nextConfiguredOutputs);
+    setLastSavedAt(getNowTimeOnly());
+    if (persistResult.issue) {
+      setPersistenceIssue(persistResult.issue);
+    } else {
+      setPersistenceIssue((prev) => (prev && prev.kind !== 'CORRUPT_JSON' ? null : prev));
+    }
+
+    notify(
+      'success',
+      auditSummary ||
+        `Estructura de "${normalized.code}" (v${normalized.version}) confirmada y persistida en borrador (${getNowTimeOnly()}).`
+    );
+    return { ok: true, persistedOutput: normalized };
   };
 
   const deleteConfiguredOutput = (outputId: string): boolean => {
@@ -2301,6 +2431,7 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         preselectedAssocOutputId,
         setPreselectedAssocOutputId,
         saveConfiguredOutput,
+        confirmAndPersistOutput,
         deleteConfiguredOutput,
         createNewRevisionFromOutput,
         deriveVariantFromOutput,

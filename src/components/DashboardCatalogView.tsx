@@ -286,10 +286,10 @@ export const DashboardCatalogView: React.FC = () => {
         : '';
 
     if (openAdvancedBuilder) {
-      openOutputInBuilder(created.id, 1);
+      openOutputInBuilder(created.id, 2);
       notify(
-        skipped.length > 0 ? 'warning' : 'info',
-        `Salida "${created.code}" (v${created.version}${assocSummary}) abierta en Opciones avanzadas (Diseñador completo de 7 pasos).${skippedNotice}`
+        skipped.length > 0 ? 'warning' : 'success',
+        `Salida "${created.code}" (v${created.version} · ${created.fields.length} campos${assocSummary}) abierta en el Diagramador visual (Paso 2).${skippedNotice}`
       );
     } else {
       notify(

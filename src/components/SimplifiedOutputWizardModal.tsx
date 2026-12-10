@@ -8,9 +8,12 @@ import {
   Check,
   CheckCircle2,
   FileCode2,
+  Layers,
   Link2,
   Plus,
+  RotateCcw,
   Search,
+  ShieldCheck,
   Sliders,
   Trash2,
   Upload,
@@ -20,6 +23,7 @@ import {
   ConfiguredOutput,
   CsvParameters,
   FormatOutputAssociation,
+  OutputSectionDefinition,
   OutputType,
   OutputValidationRule,
   PdfParameters,
@@ -46,6 +50,7 @@ import {
   resolveDynamicFileName,
   validateAssociationContext,
 } from '../domain/engine';
+import { computeCanonicalOutputFingerprint } from '../domain/cryptoIntegrity';
 import {
   AMERICAS_AND_EUROPE_COUNTRIES,
   normalizeSearchText,
@@ -131,7 +136,10 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
   const [countryRegionTab, setCountryRegionTab] = useState<'ALL' | 'América' | 'Europa'>('ALL');
   const [regulatorSelect, setRegulatorSelect] = useState<string>('');
   const [customRegulatorName, setCustomRegulatorName] = useState<string>('');
-  const [starterMode, setStarterMode] = useState<'single' | 'five'>('five');
+  const [starterMode, setStarterMode] = useState<'single' | 'five' | 'empty'>('five');
+  const [structureOrigin, setStructureOrigin] = useState<'annex' | 'template' | 'empty'>('template');
+  const [showManualStarterOverride, setShowManualStarterOverride] = useState<boolean>(false);
+  const [annexZeroFieldsDetected, setAnnexZeroFieldsDetected] = useState<boolean>(false);
   const [fields, setFields] = useState<StructureField[]>([]);
   const [nameError, setNameError] = useState<string>('');
 
@@ -165,7 +173,10 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     useState<NormativeAnnexInterpretation | null>(null);
   const [appliedAiMeta, setAppliedAiMeta] = useState<{
     outputCode?: string;
+    purpose?: string;
     description?: string;
+    dataContractId?: string;
+    sections?: OutputSectionDefinition[];
     composition?: Partial<ConfiguredOutput['composition']>;
     validationRules?: OutputValidationRule[];
     defaultDeliveryChannelId?: string;
@@ -178,6 +189,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     xmlParamsOverride?: Partial<XmlParameters>;
     pdfParamsOverride?: Partial<PdfParameters>;
     versionHistory?: ConfiguredOutput['versionHistory'];
+    baseDraft?: ConfiguredOutput;
   } | null>(null);
 
   const selectedOutputType = useMemo(
@@ -246,9 +258,10 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
   ]);
 
   const buildInitialFieldsForMode = (
-    mode: 'single' | 'five',
+    mode: 'single' | 'five' | 'empty',
     outType: OutputType
   ): StructureField[] => {
+    if (mode === 'empty') return [];
     const preview = buildQuickOutputDefaults({
       name: name || 'Nueva Salida',
       outputType: outType,
@@ -275,6 +288,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     setRegulatorSelect(initialCountryRegs[0]?.name || NO_REGULATOR_LABEL);
     setCustomRegulatorName('');
     setStarterMode('five');
+    setStructureOrigin('template');
+    setShowManualStarterOverride(false);
+    setAnnexZeroFieldsDetected(false);
     setQuickLabel('');
     setQuickDataType('Texto');
     setQuickRequired(true);
@@ -336,8 +352,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       overrideCode: autoCode,
       regulator: effectiveRegulator,
       jurisdiction,
-      starterMode,
+      starterMode: structureOrigin === 'empty' ? 'empty' : starterMode,
       customFields: fields,
+      preserveExplicitPositions: structureOrigin === 'annex',
       responsibleUser,
       defaultContractId,
       defaultChannelId,
@@ -345,11 +362,17 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     if (!appliedAiMeta) return base;
     return {
       ...base,
+      purpose: appliedAiMeta.purpose || base.purpose,
       description: appliedAiMeta.description || base.description,
+      sections:
+        appliedAiMeta.sections && appliedAiMeta.sections.length > 0
+          ? appliedAiMeta.sections
+          : base.sections,
       composition: {
         ...base.composition,
         ...(appliedAiMeta.composition || {}),
       },
+      sourceDocIds: appliedAiMeta.sourceDocIds ?? base.sourceDocIds,
       csvParamsOverride: appliedAiMeta.csvParamsOverride ?? base.csvParamsOverride,
       txtParamsOverride: appliedAiMeta.txtParamsOverride ?? base.txtParamsOverride,
       xmlParamsOverride: appliedAiMeta.xmlParamsOverride ?? base.xmlParamsOverride,
@@ -364,6 +387,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     effectiveRegulator,
     jurisdiction,
     starterMode,
+    structureOrigin,
     fields,
     responsibleUser,
     defaultContractId,
@@ -527,13 +551,33 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     }
   };
 
-  const handleSelectOutputType = (nextType: OutputType) => {
-    setOutputTypeId(nextType.id);
-    setFields((prev) => recalculateStructureFieldsForFamily(prev, nextType.family));
+  const preserveOrRecalculateFields = (
+    nextFields: StructureField[],
+    family: TechnicalFamily
+  ): StructureField[] => {
+    const hasExplicitAnnexPositions =
+      structureOrigin === 'annex' &&
+      nextFields.some(
+        (f) => typeof f.startPosition === 'number' && typeof f.endPosition === 'number'
+      );
+    if (hasExplicitAnnexPositions) {
+      return nextFields.map((f, idx) => ({ ...f, order: idx + 1 }));
+    }
+    return recalculateStructureFieldsForFamily(nextFields, family);
   };
 
-  const handleStarterModeChange = (nextMode: 'single' | 'five') => {
+  const handleSelectOutputType = (nextType: OutputType) => {
+    setOutputTypeId(nextType.id);
+    setFields((prev) => preserveOrRecalculateFields(prev, nextType.family));
+  };
+
+  const handleStarterModeChange = (nextMode: 'single' | 'five' | 'empty') => {
     setStarterMode(nextMode);
+    setStructureOrigin(nextMode === 'empty' ? 'empty' : 'template');
+    setShowManualStarterOverride(false);
+    if (nextMode !== 'empty') {
+      setAnnexZeroFieldsDetected(false);
+    }
     if (selectedOutputType) {
       setFields(buildInitialFieldsForMode(nextMode, selectedOutputType));
     }
@@ -552,7 +596,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       required: quickRequired,
     });
     setFields((prev) =>
-      recalculateStructureFieldsForFamily([...prev, newField], selectedOutputType.family)
+      preserveOrRecalculateFields([...prev, newField], selectedOutputType.family)
     );
     setQuickLabel('');
   };
@@ -574,9 +618,10 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         if (typeof patch.label === 'string') {
           const prevAuto = buildAutoTechnicalName(f.label, []);
           const isAutoTech =
-            /^campo_\d+$/.test(f.technicalName) ||
-            f.technicalName === prevAuto ||
-            f.technicalName.startsWith(`${prevAuto}_`);
+            structureOrigin !== 'annex' &&
+            (/^campo_\d+$/.test(f.technicalName) ||
+              f.technicalName === prevAuto ||
+              f.technicalName.startsWith(`${prevAuto}_`));
           next.label = patch.label;
           if (isAutoTech && patch.label.trim().length > 0) {
             const others = prev.filter((o) => o.id !== f.id).map((o) => o.technicalName);
@@ -604,7 +649,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         }
         return next;
       });
-      return recalculateStructureFieldsForFamily(updated, selectedOutputType.family);
+      return preserveOrRecalculateFields(updated, selectedOutputType.family);
     });
   };
 
@@ -617,14 +662,15 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       const temp = copy[index];
       copy[index] = copy[targetIdx];
       copy[targetIdx] = temp;
-      return recalculateStructureFieldsForFamily(copy, selectedOutputType.family);
+      return preserveOrRecalculateFields(copy, selectedOutputType.family);
     });
   };
 
   const handleDeleteModalField = (fieldId: string) => {
-    if (!selectedOutputType || fields.length <= 1) return;
+    if (!selectedOutputType) return;
+    if (structureOrigin !== 'empty' && fields.length <= 1) return;
     setFields((prev) =>
-      recalculateStructureFieldsForFamily(
+      preserveOrRecalculateFields(
         prev.filter((f) => f.id !== fieldId),
         selectedOutputType.family
       )
@@ -676,31 +722,70 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     const registeredDoc = applied.normativeSourceDoc
       ? registerNormativeSourceDoc(applied.normativeSourceDoc)
       : undefined;
+    const resolvedSourceDocIds = registeredDoc
+      ? Array.from(new Set([...(applied.draft.sourceDocIds || []), registeredDoc.id]))
+      : applied.draft.sourceDocIds;
+
+    const extractedFieldCount = interp.suggestedFields.length;
+    const hasInterpretedFields =
+      extractedFieldCount > 0 && applied.draft.fields.length > 0;
+
+    const interpretedFieldsWithDoc = hasInterpretedFields
+      ? applied.draft.fields.map((f) => ({
+          ...f,
+          sourceDocId: f.sourceDocId || registeredDoc?.id,
+        }))
+      : [];
+
+    const interpretedRulesWithDoc = applied.draft.validationRules.map((r) => ({
+      ...r,
+      sourceDocId: r.sourceDocId || registeredDoc?.id,
+    }));
+
     setAppliedInterpretation(interp);
     setAppliedAiMeta({
       outputCode: applied.draft.code,
+      purpose: applied.draft.purpose,
       description: applied.draft.description,
+      dataContractId: applied.draft.dataContractId,
+      sections: applied.draft.sections,
       composition: applied.draft.composition,
-      validationRules: applied.draft.validationRules,
+      validationRules: interpretedRulesWithDoc,
       defaultDeliveryChannelId: applied.draft.defaultDeliveryChannelId,
       signatureServiceRef: applied.draft.signatureServiceRef,
       encryptionPolicy: applied.draft.encryptionPolicy,
       deliveryConditionsNote: applied.draft.deliveryConditionsNote,
-      sourceDocIds: registeredDoc
-        ? Array.from(new Set([...(applied.draft.sourceDocIds || []), registeredDoc.id]))
-        : applied.draft.sourceDocIds,
+      sourceDocIds: resolvedSourceDocIds,
       csvParamsOverride: applied.draft.csvParamsOverride,
       txtParamsOverride: applied.draft.txtParamsOverride,
       xmlParamsOverride: applied.draft.xmlParamsOverride,
       pdfParamsOverride: applied.draft.pdfParamsOverride,
       versionHistory: applied.draft.versionHistory,
+      baseDraft: {
+        ...applied.draft,
+        sourceDocIds: resolvedSourceDocIds,
+        fields: interpretedFieldsWithDoc,
+        validationRules: interpretedRulesWithDoc,
+      },
     });
 
     setName(applied.draft.name);
     setNameError('');
     setOutputTypeId(applied.matchedOutputTypeId);
     setJurisdiction(applied.matchedCountry);
-    setFields(applied.draft.fields);
+
+    if (hasInterpretedFields) {
+      setStructureOrigin('annex');
+      setAnnexZeroFieldsDetected(false);
+      setShowManualStarterOverride(false);
+      setFields(interpretedFieldsWithDoc);
+    } else {
+      setStructureOrigin('empty');
+      setStarterMode('empty');
+      setAnnexZeroFieldsDetected(true);
+      setShowManualStarterOverride(false);
+      setFields([]);
+    }
 
     const countryRegs = resolveRegulatorsForCountry(applied.matchedCountry, receivingOrganisms);
     const normDetected = normalizeSearchText(applied.matchedRegulatorName);
@@ -757,10 +842,64 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     }
 
     setShowAnnexImporter(false);
+    // Advance directly to Step 2 so the user immediately reviews the real interpreted structure
+    setStep(2);
   };
 
   const buildFinalDraft = (): ConfiguredOutput => {
     const today = new Date().toISOString().slice(0, 10);
+
+    // Path A: Structure originated directly from TOTALiA® normative annex interpretation.
+    // Build directly from the normalized interpreted draft so NO generic template can ever
+    // substitute fields, sections, positions, validations, or documentary evidence.
+    if (structureOrigin === 'annex' && appliedAiMeta?.baseDraft) {
+      const interpretedBase = appliedAiMeta.baseDraft;
+      const ext =
+        selectedOutputType?.extension.replace(/^\./, '').toLowerCase() ||
+        interpretedBase.composition.extension ||
+        'csv';
+      const resolvedDraft: ConfiguredOutput = {
+        ...interpretedBase,
+        id: `OUT-${Date.now().toString(36).toUpperCase()}`,
+        code: autoCode,
+        name: name.trim() || interpretedBase.name || 'Nueva Salida Regulatoria',
+        purpose: appliedAiMeta.purpose || interpretedBase.purpose,
+        description: appliedAiMeta.description || interpretedBase.description,
+        jurisdiction,
+        regulator: effectiveRegulator,
+        outputTypeId: selectedOutputType?.id || interpretedBase.outputTypeId,
+        responsibleUser,
+        status: 'Borrador',
+        updatedAt: today,
+        sections:
+          appliedAiMeta.sections && appliedAiMeta.sections.length > 0
+            ? appliedAiMeta.sections
+            : interpretedBase.sections,
+        fields: fields.map((f, idx) => ({ ...f, order: idx + 1 })),
+        validationRules: appliedAiMeta.validationRules ?? interpretedBase.validationRules,
+        sourceDocIds: appliedAiMeta.sourceDocIds ?? interpretedBase.sourceDocIds,
+        composition: {
+          ...interpretedBase.composition,
+          ...(appliedAiMeta.composition || {}),
+          extension: ext,
+        },
+        defaultDeliveryChannelId:
+          appliedAiMeta.defaultDeliveryChannelId || interpretedBase.defaultDeliveryChannelId,
+        signatureServiceRef:
+          appliedAiMeta.signatureServiceRef || interpretedBase.signatureServiceRef,
+        encryptionPolicy: appliedAiMeta.encryptionPolicy || interpretedBase.encryptionPolicy,
+        deliveryConditionsNote:
+          appliedAiMeta.deliveryConditionsNote ?? interpretedBase.deliveryConditionsNote,
+        csvParamsOverride: appliedAiMeta.csvParamsOverride ?? interpretedBase.csvParamsOverride,
+        txtParamsOverride: appliedAiMeta.txtParamsOverride ?? interpretedBase.txtParamsOverride,
+        xmlParamsOverride: appliedAiMeta.xmlParamsOverride ?? interpretedBase.xmlParamsOverride,
+        pdfParamsOverride: appliedAiMeta.pdfParamsOverride ?? interpretedBase.pdfParamsOverride,
+        versionHistory: appliedAiMeta.versionHistory ?? interpretedBase.versionHistory,
+      };
+      resolvedDraft.fingerprint = computeCanonicalOutputFingerprint(resolvedDraft);
+      return resolvedDraft;
+    }
+
     const base = buildQuickOutputDefaults({
       name: name.trim() || 'Nueva Salida Regulatoria',
       outputType: selectedOutputType,
@@ -768,8 +907,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       overrideCode: autoCode,
       regulator: effectiveRegulator,
       jurisdiction,
-      starterMode,
+      starterMode: structureOrigin === 'empty' ? 'empty' : starterMode,
       customFields: fields,
+      preserveExplicitPositions: false,
       responsibleUser,
       defaultContractId,
       defaultChannelId,
@@ -777,9 +917,14 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       nowDateTime: `${today} 09:00`,
     });
     if (!appliedAiMeta) return base;
-    return {
+    const merged: ConfiguredOutput = {
       ...base,
+      purpose: appliedAiMeta.purpose || base.purpose,
       description: appliedAiMeta.description || base.description,
+      sections:
+        appliedAiMeta.sections && appliedAiMeta.sections.length > 0
+          ? appliedAiMeta.sections
+          : base.sections,
       composition: {
         ...base.composition,
         ...(appliedAiMeta.composition || {}),
@@ -799,6 +944,8 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       validationRules: appliedAiMeta.validationRules ?? base.validationRules,
       versionHistory: appliedAiMeta.versionHistory ?? base.versionHistory,
     };
+    merged.fingerprint = computeCanonicalOutputFingerprint(merged);
+    return merged;
   };
 
   const validateBeforeAdvance = (): boolean => {
@@ -829,7 +976,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
   const handleFinishCreate = () => {
     if (!validateBeforeAdvance()) return;
     const created = buildFinalDraft();
-    onCreateOutput(created, formatSelections, false);
+    // When created directly from a TOTALiA®-interpreted normative annex, open directly into
+    // the Visual Diagrammer (Step 2) so the user immediately works on the real interpreted structure.
+    onCreateOutput(created, formatSelections, structureOrigin === 'annex');
   };
 
   const totalTxtLength = fields.reduce((acc, f) => acc + Math.max(1, f.length || 1), 0);
@@ -1247,42 +1396,227 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
           {/* STEP 2: ESTRUCTURA DE CAMPOS */}
           {step === 2 && (
             <div className="space-y-5">
-              {/* Starter Template Choice */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => handleStarterModeChange('five')}
-                  className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
-                    starterMode === 'five'
-                      ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
-                  }`}
+              {/* Origin A: Structure directly interpreted from a Normative Annex by TOTALiA® */}
+              {structureOrigin === 'annex' && appliedInterpretation ? (
+                <div
+                  data-testid="wizard-annex-structure-banner"
+                  className="rounded-lg border border-emerald-300 bg-emerald-50/70 p-4 space-y-3"
                 >
-                  <div className="font-semibold text-slate-900">
-                    Plantilla estándar de 5 campos
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-emerald-950">
+                          Estructura generada directamente desde el anexo normativo interpretado por TOTALiA®
+                        </div>
+                        <p className="text-[11px] text-emerald-900 mt-0.5">
+                          Documento fuente: <strong className="font-mono">{appliedInterpretation.sourceFileName}</strong> ·{' '}
+                          <strong className="tabular-nums">{fields.length}</strong> campo(s) reales ·{' '}
+                          <strong className="tabular-nums">
+                            {appliedAiMeta?.sections?.length ||
+                              new Set(fields.map((f) => f.recordSection)).size}
+                          </strong>{' '}
+                          sección(es) ·{' '}
+                          <strong className="tabular-nums">
+                            {appliedAiMeta?.validationRules?.length || 0}
+                          </strong>{' '}
+                          regla(s) de validación. Ninguna plantilla genérica sustituye esta estructura.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleOpenAdvancedOptions}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#1E4E8C] hover:bg-[#163A69] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Crear borrador y abrir en Diagramador visual</span>
+                    </button>
                   </div>
-                  <div className="text-[11px] text-slate-600 mt-0.5">
-                    Fecha de Corte, ID Obligación, Nombre o Razón Social, Saldo al Corte y Estado.
-                  </div>
-                </button>
 
-                <button
-                  type="button"
-                  onClick={() => handleStarterModeChange('single')}
-                  className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
-                    starterMode === 'single'
-                      ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
-                  }`}
+                  {/* Secondary explicit disclosure if the user deliberately wants to discard the annex structure */}
+                  <div className="pt-2 border-t border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-emerald-900/90">
+                      Puede ajustar campos aquí o pasar directamente al Diagramador visual para edición interactiva completa.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowManualStarterOverride((prev) => !prev)}
+                      className="text-slate-600 hover:text-slate-900 underline font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      {showManualStarterOverride
+                        ? 'Ocultar alternativas manuales'
+                        : 'Descartar y usar plantilla estándar o estructura vacía (opcional)'}
+                    </button>
+                  </div>
+
+                  {showManualStarterOverride && (
+                    <div className="p-3 rounded-md bg-white border border-amber-300 space-y-2.5">
+                      <div className="text-[11px] text-amber-950 font-semibold flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span>
+                          Al seleccionar una alternativa manual se reemplazarán los {fields.length} campos interpretados del anexo.
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleStarterModeChange('five')}
+                          className="p-2.5 rounded border border-slate-200 hover:border-[#1E4E8C] hover:bg-blue-50/40 text-left cursor-pointer"
+                        >
+                          <div className="font-semibold text-slate-900">
+                            Plantilla estándar (5 campos)
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            Reemplaza por plantilla base de cartera
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStarterModeChange('single')}
+                          className="p-2.5 rounded border border-slate-200 hover:border-[#1E4E8C] hover:bg-blue-50/40 text-left cursor-pointer"
+                        >
+                          <div className="font-semibold text-slate-900">
+                            Estructura mínima (1 campo)
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            Solo ID Obligación inicial
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStarterModeChange('empty')}
+                          className="p-2.5 rounded border border-slate-200 hover:border-[#1E4E8C] hover:bg-blue-50/40 text-left cursor-pointer"
+                        >
+                          <div className="font-semibold text-slate-900">
+                            Estructura vacía (0 campos)
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            Iniciar desde cero manualmente
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : annexZeroFieldsDetected && appliedInterpretation ? (
+                /* Zero-field diagnostic when TOTALiA® could not extract structured fields */
+                <div
+                  data-testid="wizard-annex-zero-fields-diagnostic"
+                  className="rounded-lg border border-amber-300 bg-amber-50/80 p-4 space-y-3"
                 >
-                  <div className="font-semibold text-slate-900">
-                    Estructura inicial limpia (1 campo)
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="text-xs font-bold text-amber-950">
+                        TOTALiA® no identificó campos estructurados en “{appliedInterpretation.sourceFileName}”
+                      </div>
+                      <p className="text-[11px] text-amber-900">
+                        No se aplicó ninguna plantilla genérica de forma automática. Elija explícitamente cómo desea continuar:
+                      </p>
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-600 mt-0.5">
-                    Inicia únicamente con ID Obligación para agregar sus columnas a medida.
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStep(1);
+                        setShowAnnexImporter(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white font-semibold cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reintentar interpretación con TOTALiA®</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAnnexZeroFieldsDetected(false)}
+                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
+                    >
+                      Continuar con estructura vacía (manual)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStarterModeChange('five')}
+                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
+                    >
+                      Usar plantilla estándar de 5 campos
+                    </button>
                   </div>
-                </button>
-              </div>
+                </div>
+              ) : (
+                /* Paths B & C (Template / Minimal / Empty) + Quick link to Path A (Annex Import) */
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                      Origen de la estructura inicial
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStep(1);
+                        setShowAnnexImporter(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E4E8C] hover:underline cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Importar estructura desde anexo normativo con TOTALiA®</span>
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleStarterModeChange('five')}
+                      className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
+                        structureOrigin === 'template' && starterMode === 'five'
+                          ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="font-semibold text-slate-900">
+                        Plantilla estándar de 5 campos
+                      </div>
+                      <div className="text-[11px] text-slate-600 mt-0.5">
+                        Fecha de Corte, ID Obligación, Nombre o Razón Social, Saldo al Corte y Estado.
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleStarterModeChange('single')}
+                      className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
+                        structureOrigin === 'template' && starterMode === 'single'
+                          ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="font-semibold text-slate-900">
+                        Estructura inicial mínima (1 campo)
+                      </div>
+                      <div className="text-[11px] text-slate-600 mt-0.5">
+                        Inicia únicamente con ID Obligación para agregar sus columnas a medida.
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleStarterModeChange('empty')}
+                      className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
+                        structureOrigin === 'empty'
+                          ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="font-semibold text-slate-900">
+                        Estructura vacía (0 campos)
+                      </div>
+                      <div className="text-[11px] text-slate-600 mt-0.5">
+                        Construya los campos desde cero sin columnas genéricas precargadas.
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Quick Field Add Bar */}
               <form
@@ -1335,6 +1669,11 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                   <span>
                     <strong className="text-slate-900 tabular-nums">{fields.length}</strong>{' '}
                     campo(s) en la estructura ({selectedOutputType?.family})
+                    {structureOrigin === 'annex' && (
+                      <span className="ml-2 text-emerald-800 font-semibold">
+                        · Origen: Anexo interpretado TOTALiA®
+                      </span>
+                    )}
                   </span>
                   {selectedOutputType?.family === 'TXT' && (
                     <span className="font-mono tabular-nums text-slate-700">
@@ -1343,123 +1682,161 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                   )}
                 </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-white border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
-                        <th className="py-2 px-3 w-10">#</th>
-                        <th className="py-2 px-3">Nombre del campo</th>
-                        <th className="py-2 px-3 w-32">Tipo</th>
-                        <th className="py-2 px-3 w-24 text-right">Long.</th>
-                        <th className="py-2 px-3 w-20 text-center">Oblig.</th>
-                        <th className="py-2 px-3 w-28 text-right">Acciones</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 bg-white">
-                      {fields.map((f, index) => {
-                        const startPos = f.startPosition || 1;
-                        const endPos = startPos + Math.max(1, f.length || 1) - 1;
-                        return (
-                          <tr key={f.id} className="hover:bg-slate-50/80 transition-colors">
-                            <td className="py-2 px-3 font-mono font-semibold text-slate-500 tabular-nums">
-                              {f.order}
-                            </td>
-                            <td className="py-2 px-3">
-                              <input
-                                type="text"
-                                aria-label={`Nombre campo ${f.order}`}
-                                value={f.label}
-                                onChange={(e) =>
-                                  handleUpdateModalField(f.id, { label: e.target.value })
-                                }
-                                className="w-full font-medium text-slate-900 bg-transparent border-b border-transparent focus:border-[#1E4E8C] focus:bg-white px-1 py-0.5 rounded focus:outline-none"
-                              />
-                              <div className="text-[10px] font-mono text-slate-500 px-1 tabular-nums">
-                                {f.technicalName}
-                                {selectedOutputType?.family === 'TXT' &&
-                                  ` · Pos [${startPos}..${endPos}]`}
-                              </div>
-                            </td>
-                            <td className="py-2 px-3">
-                              <select
-                                aria-label={`Tipo campo ${f.order}`}
-                                value={f.dataType}
-                                onChange={(e) =>
-                                  handleUpdateModalField(f.id, {
-                                    dataType: e.target.value as StructureField['dataType'],
-                                  })
-                                }
-                                className="w-full border border-slate-200 rounded px-2 py-1 bg-white text-slate-800"
-                              >
-                                <option value="Texto">Texto</option>
-                                <option value="Entero">Entero</option>
-                                <option value="Decimal">Decimal</option>
-                                <option value="Fecha">Fecha</option>
-                                <option value="Booleano">Booleano</option>
-                                <option value="Catálogo">Catálogo</option>
-                              </select>
-                            </td>
-                            <td className="py-2 px-3 text-right">
-                              <input
-                                type="number"
-                                min={1}
-                                aria-label={`Longitud campo ${f.order}`}
-                                value={f.length}
-                                onChange={(e) =>
-                                  handleUpdateModalField(f.id, {
-                                    length: Number(e.target.value),
-                                  })
-                                }
-                                className="w-16 border border-slate-200 rounded px-2 py-1 text-right font-mono tabular-nums text-slate-900"
-                              />
-                            </td>
-                            <td className="py-2 px-3 text-center">
-                              <input
-                                type="checkbox"
-                                aria-label={`Obligatorio campo ${f.order}`}
-                                checked={f.required}
-                                onChange={(e) =>
-                                  handleUpdateModalField(f.id, { required: e.target.checked })
-                                }
-                              />
-                            </td>
-                            <td className="py-2 px-3 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  disabled={index === 0}
-                                  onClick={() => handleMoveModalField(index, 'up')}
-                                  className="p-1 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 cursor-pointer"
-                                  title="Subir campo"
+                {fields.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-600 bg-white">
+                    La estructura está vacía (0 campos). Agregue campos arriba o cree el borrador para diseñarlo en el Diagramador visual.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-white border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                          <th className="py-2 px-3 w-10">#</th>
+                          <th className="py-2 px-3 w-28">Sección</th>
+                          <th className="py-2 px-3">Nombre del campo</th>
+                          <th className="py-2 px-3 w-32">Tipo</th>
+                          <th className="py-2 px-3 w-24 text-right">Long.</th>
+                          <th className="py-2 px-3 w-20 text-center">Oblig.</th>
+                          <th className="py-2 px-3 w-28 text-right">Acciones</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 bg-white">
+                        {fields.map((f, index) => {
+                          const hasPos =
+                            typeof f.startPosition === 'number' &&
+                            typeof f.endPosition === 'number';
+                          const startPos = f.startPosition || 1;
+                          const endPos =
+                            f.endPosition || startPos + Math.max(1, f.length || 1) - 1;
+                          return (
+                            <tr key={f.id} className="hover:bg-slate-50/80 transition-colors">
+                              <td className="py-2 px-3 font-mono font-semibold text-slate-500 tabular-nums">
+                                {f.order}
+                              </td>
+                              <td className="py-2 px-3">
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700">
+                                  {f.recordSection}
+                                </span>
+                                {f.recordTypeCode && (
+                                  <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                    Tipo {f.recordTypeCode}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2 px-3">
+                                <input
+                                  type="text"
+                                  aria-label={`Nombre campo ${f.order}`}
+                                  value={f.label}
+                                  onChange={(e) =>
+                                    handleUpdateModalField(f.id, { label: e.target.value })
+                                  }
+                                  className="w-full font-medium text-slate-900 bg-transparent border-b border-transparent focus:border-[#1E4E8C] focus:bg-white px-1 py-0.5 rounded focus:outline-none"
+                                />
+                                <div className="text-[10px] font-mono text-slate-500 px-1 tabular-nums flex flex-wrap items-center gap-1.5">
+                                  <span>{f.technicalName}</span>
+                                  {(selectedOutputType?.family === 'TXT' || hasPos) && (
+                                    <span>· Pos [{startPos}..{endPos}]</span>
+                                  )}
+                                  {f.evidenceLevel && structureOrigin === 'annex' && (
+                                    <span
+                                      className={`font-sans font-semibold px-1 rounded ${
+                                        f.evidenceLevel === 'Explícito'
+                                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                          : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                      }`}
+                                    >
+                                      {f.evidenceLevel}
+                                    </span>
+                                  )}
+                                  {f.pendingAttributes && f.pendingAttributes.length > 0 && (
+                                    <span className="font-sans text-amber-800">
+                                      · Pendiente: {f.pendingAttributes.join(', ')}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3">
+                                <select
+                                  aria-label={`Tipo campo ${f.order}`}
+                                  value={f.dataType}
+                                  onChange={(e) =>
+                                    handleUpdateModalField(f.id, {
+                                      dataType: e.target.value as StructureField['dataType'],
+                                    })
+                                  }
+                                  className="w-full border border-slate-200 rounded px-2 py-1 bg-white text-slate-800"
                                 >
-                                  <ArrowUp className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={index === fields.length - 1}
-                                  onClick={() => handleMoveModalField(index, 'down')}
-                                  className="p-1 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 cursor-pointer"
-                                  title="Bajar campo"
-                                >
-                                  <ArrowDown className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={fields.length <= 1}
-                                  onClick={() => handleDeleteModalField(f.id)}
-                                  className="p-1 rounded hover:bg-rose-100 text-rose-700 disabled:opacity-30 cursor-pointer"
-                                  title="Eliminar campo"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                                  <option value="Texto">Texto</option>
+                                  <option value="Entero">Entero</option>
+                                  <option value="Decimal">Decimal</option>
+                                  <option value="Fecha">Fecha</option>
+                                  <option value="Booleano">Booleano</option>
+                                  <option value="Catálogo">Catálogo</option>
+                                </select>
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  aria-label={`Longitud campo ${f.order}`}
+                                  value={f.length}
+                                  onChange={(e) =>
+                                    handleUpdateModalField(f.id, {
+                                      length: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-16 border border-slate-200 rounded px-2 py-1 text-right font-mono tabular-nums text-slate-900"
+                                />
+                              </td>
+                              <td className="py-2 px-3 text-center">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Obligatorio campo ${f.order}`}
+                                  checked={f.required}
+                                  onChange={(e) =>
+                                    handleUpdateModalField(f.id, { required: e.target.checked })
+                                  }
+                                />
+                              </td>
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={index === 0}
+                                    onClick={() => handleMoveModalField(index, 'up')}
+                                    className="p-1 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 cursor-pointer"
+                                    title="Subir campo"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={index === fields.length - 1}
+                                    onClick={() => handleMoveModalField(index, 'down')}
+                                    className="p-1 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 cursor-pointer"
+                                    title="Bajar campo"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={structureOrigin !== 'empty' && fields.length <= 1}
+                                    onClick={() => handleDeleteModalField(f.id)}
+                                    className="p-1 rounded hover:bg-rose-100 text-rose-700 disabled:opacity-30 cursor-pointer"
+                                    title="Eliminar campo"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
 
               {wizardSimilarityReport && wizardSimilarityReport.candidates.length > 0 && (
@@ -2039,7 +2416,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold whitespace-nowrap cursor-pointer"
           >
             <Sliders className="w-3.5 h-3.5 text-[#1E4E8C]" />
-            Opciones avanzadas
+            {structureOrigin === 'annex'
+              ? 'Abrir en Diagramador visual'
+              : 'Opciones avanzadas / Diagramador'}
           </button>
 
           <div className="flex items-center gap-2.5 ml-auto">
@@ -2078,7 +2457,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                 className="inline-flex items-center gap-1.5 px-5 py-2 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white text-xs font-bold whitespace-nowrap cursor-pointer"
               >
                 <Check className="w-3.5 h-3.5" />
-                Crear salida
+                {structureOrigin === 'annex'
+                  ? 'Crear borrador y abrir en Diagramador visual'
+                  : 'Crear salida'}
               </button>
             )}
           </div>

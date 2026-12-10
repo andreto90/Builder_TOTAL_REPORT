@@ -1258,36 +1258,7 @@ export function buildConfiguredOutputFromInterpretation(params: {
     proposal: InterpretedFieldProposal;
     originalIndex: number;
     override?: NormativeFieldOverride;
-  }> =
-    filteredFieldEntries.length > 0
-      ? filteredFieldEntries
-      : acceptedFieldSet && interpretation.suggestedFields.length > 0
-      ? []
-      : [
-          {
-            originalIndex: 0,
-            proposal: {
-              normativeOrder: 1,
-              technicalName: 'registro_pendiente_revision',
-              label: 'Campo pendiente de definición normativa',
-              description:
-                'El documento no permitió extraer campos detallados automáticamente.',
-              recordSection: 'Detalle' as const,
-              dataType: 'Texto' as const,
-              length: 0,
-              formatMask: '',
-              paddingChar: 'Ninguno' as const,
-              alignment: 'Izquierda' as const,
-              required: true,
-              requiredSpecified: false,
-              defaultValue: '',
-              evidenceLevel: 'Pendiente' as const,
-              documentLocation: 'No especificada en el documento',
-              evidenceNote: 'Revisar sección de elementos no interpretados.',
-              pendingAttributes: ['length', 'required'],
-            },
-          },
-        ];
+  }> = filteredFieldEntries;
 
   const proposedFields: StructureField[] = sourceFieldEntries.map(
     ({ proposal: pf, originalIndex, override }, idx) => {
@@ -1562,6 +1533,8 @@ export function buildConfiguredOutputFromInterpretation(params: {
     overrideCode: finalCode,
     regulator: resolvedRegulatorName,
     jurisdiction: matchedCountry,
+    starterMode: 'empty',
+    preserveExplicitPositions: true,
     customFields: normalizedFields,
     responsibleUser,
     defaultContractId,

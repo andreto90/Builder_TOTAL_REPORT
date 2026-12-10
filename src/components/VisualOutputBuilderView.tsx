@@ -18,6 +18,7 @@ import {
   HelpCircle,
   Info,
   Layers,
+  LayoutGrid,
   Link2,
   Lock,
   Plus,
@@ -27,6 +28,7 @@ import {
   ShieldAlert,
   Sliders,
   Sparkles,
+  Table2,
   Trash2,
   Upload,
   Wand2,
@@ -80,6 +82,15 @@ import {
   TotaliaBuilderAssistantModal,
   TotaliaActionType,
 } from './TotaliaBuilderAssistantModal';
+import { VisualOutputDiagrammer } from './diagrammer/VisualOutputDiagrammer';
+import type { VisualDiagrammerSessionOutput } from '../domain/visualDiagrammerEngine';
+import {
+  propagateFieldRenameToDraft,
+  reconcileConfirmedStructureDraft,
+  reconcileSectionsWithFields,
+  type DiagrammerConfirmResult,
+  type StructureConfirmationAudit,
+} from '../domain/diagrammerIntegration';
 
 const WIZARD_STEPS = [
   { step: 1, title: 'Paso 1. Datos generales', subtitle: 'Identificación y tipo de archivo' },
@@ -113,6 +124,7 @@ export const VisualOutputBuilderView: React.FC = () => {
     activeUserRole,
     lastSavedAt,
     saveConfiguredOutput,
+    confirmAndPersistOutput,
     saveOutputType,
     saveDataContract,
     saveCatalogSourceFormat,
@@ -160,6 +172,89 @@ export const VisualOutputBuilderView: React.FC = () => {
   const [showAnnexImportModal, setShowAnnexImportModal] = useState<boolean>(false);
   const [totaliaModalAction, setTotaliaModalAction] =
     useState<TotaliaActionType>('siguiente_paso');
+  const [step2ViewMode, setStep2ViewMode] = useState<'diagrammer' | 'classic'>('diagrammer');
+  const [diagrammerUnconfirmedCount, setDiagrammerUnconfirmedCount] = useState<number>(0);
+  const [showModeSwitchGuard, setShowModeSwitchGuard] = useState<boolean>(false);
+
+  const handleApplyDiagrammerWorkingCopy = (
+    sessionOutput: VisualDiagrammerSessionOutput,
+    audit: StructureConfirmationAudit
+  ): DiagrammerConfirmResult => {
+    if (isImmutable || sessionOutput.readOnlyPublished) {
+      const msg =
+        'Salida publicada inmutable: no se puede sobrescribir. Cree una nueva revisión para editar.';
+      notify('warning', msg);
+      return { ok: false, error: msg, audit };
+    }
+    if (!audit.canConfirm) {
+      notify('error', audit.summaryText);
+      return { ok: false, error: audit.summaryText, audit };
+    }
+
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+
+    const reconciled = reconcileConfirmedStructureDraft({
+      baseline: draft,
+      workingDraft: sessionOutput.workingDraft,
+      family: selectedOutputType.family,
+      enforceNormativeProtection:
+        isRegulatoryVariant || isRegulatoryConfiguredOutput(draft),
+      confirmedBy: activeUserRole,
+      nowDate: `${yyyy}-${mm}-${dd}`,
+      nowDateTime: `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`,
+    });
+
+    const summaryMsg =
+      reconciled.updatedRuleIds.length > 0
+        ? `Estructura de "${reconciled.confirmedDraft.code}" (v${reconciled.confirmedDraft.version}) confirmada y guardada en borrador (${reconciled.pendingChangesCount} cambio(s), ${reconciled.confirmedDraft.fields.length} campos, ${reconciled.updatedRuleIds.length} regla(s) sincronizada(s)).`
+        : `Estructura de "${reconciled.confirmedDraft.code}" (v${reconciled.confirmedDraft.version}) confirmada y guardada en borrador (${reconciled.pendingChangesCount} cambio(s), ${reconciled.confirmedDraft.fields.length} campos).`;
+
+    const persistResult = confirmAndPersistOutput(reconciled.confirmedDraft, summaryMsg);
+    if (!persistResult.ok || !persistResult.persistedOutput) {
+      return {
+        ok: false,
+        error:
+          persistResult.error ||
+          'No se pudo guardar la estructura confirmada. Los cambios pendientes se conservan en el diagramador.',
+        audit,
+      };
+    }
+
+    // Already persisted synchronously via confirmAndPersistOutput; sync local draft without redundant write
+    isDraftDirtyRef.current = false;
+    setDraft(persistResult.persistedOutput);
+    setDiagrammerUnconfirmedCount(0);
+    setShowModeSwitchGuard(false);
+
+    if (
+      persistResult.persistedOutput.fields.length > 0 &&
+      !persistResult.persistedOutput.fields.some((f) => f.id === selectedFieldId)
+    ) {
+      setSelectedFieldId(persistResult.persistedOutput.fields[0].id);
+    }
+
+    return {
+      ok: true,
+      persistedDraft: persistResult.persistedOutput,
+      audit,
+    };
+  };
+
+  const handleRequestStep2ModeChange = (nextMode: 'diagrammer' | 'classic') => {
+    if (nextMode === step2ViewMode) return;
+    if (step2ViewMode === 'diagrammer' && nextMode === 'classic' && diagrammerUnconfirmedCount > 0) {
+      setShowModeSwitchGuard(true);
+      return;
+    }
+    setShowModeSwitchGuard(false);
+    setStep2ViewMode(nextMode);
+  };
 
   const openTotaliaWithAction = (action: TotaliaActionType) => {
     setTotaliaModalAction(action);
@@ -192,6 +287,10 @@ export const VisualOutputBuilderView: React.FC = () => {
           ? applied.matchedRegulatorName
           : prev.regulator,
       outputTypeId: applied.matchedOutputTypeId || prev.outputTypeId,
+      sections:
+        applied.draft.sections && applied.draft.sections.length > 0
+          ? applied.draft.sections
+          : prev.sections,
       fields: applied.draft.fields.map((f) => ({
         ...f,
         sourceDocId: f.sourceDocId || registeredDoc?.id,
@@ -227,6 +326,7 @@ export const VisualOutputBuilderView: React.FC = () => {
       setSelectedFieldId(applied.draft.fields[0].id);
     }
     setShowAnnexImportModal(false);
+    setStep2ViewMode('diagrammer');
     setBuilderStep(2);
     const pendingMsg =
       interp.uninterpretedItems.length > 0
@@ -262,10 +362,11 @@ export const VisualOutputBuilderView: React.FC = () => {
     };
     saveConfiguredOutput(newDraft, true);
     setShowAnnexImportModal(false);
-    openOutputInBuilder(newDraft.id, 1);
+    setStep2ViewMode('diagrammer');
+    openOutputInBuilder(newDraft.id, 2);
     notify(
       'success',
-      `Nueva normatividad incorporada en Borrador (${newDraft.code} v${newDraft.version}) con evidencia documental ${registeredDoc.id}.`
+      `Nueva normatividad incorporada en Borrador (${newDraft.code} v${newDraft.version} · ${newDraft.fields.length} campos) abierta en el Diagramador visual con evidencia ${registeredDoc.id}.`
     );
   };
 
@@ -319,7 +420,7 @@ export const VisualOutputBuilderView: React.FC = () => {
 
   const isDraftDirtyRef = useRef<boolean>(false);
 
-  // Sync local draft when selectedOutputId changes or when status transitions externally
+  // Sync local draft when selectedOutputId changes or when status/structure transitions externally
   useEffect(() => {
     isDraftDirtyRef.current = false;
     setDraft(currentStoredOutput);
@@ -333,6 +434,7 @@ export const VisualOutputBuilderView: React.FC = () => {
     currentStoredOutput.id,
     currentStoredOutput.version,
     currentStoredOutput.status,
+    currentStoredOutput.fingerprint,
     currentStoredOutput.baseOutputId,
     currentStoredOutput.baseOutputVersion,
     currentStoredOutput.variantInheritance?.lastBaseSyncAt,
@@ -1048,14 +1150,40 @@ export const VisualOutputBuilderView: React.FC = () => {
     }
     setNormativeLockWarning(null);
     updateDraft((prev) => {
+      const prevField = prev.fields.find((f) => f.id === fieldId);
       const updatedFields = prev.fields.map((f) => {
         if (f.id !== fieldId) return f;
         return { ...f, ...patch };
       });
-      return {
+      let nextDraft: ConfiguredOutput = {
         ...prev,
         fields: updatedFields,
       };
+      // Bidirectional sync: propagate technicalName rename into Step 4 validation rules
+      if (
+        prevField &&
+        typeof patch.technicalName === 'string' &&
+        patch.technicalName.trim() &&
+        patch.technicalName !== prevField.technicalName
+      ) {
+        const propagated = propagateFieldRenameToDraft({
+          draft: nextDraft,
+          fieldId,
+          oldTechnicalName: prevField.technicalName,
+          newTechnicalName: patch.technicalName,
+          enforceNormativeProtection:
+            isRegulatoryVariant || isRegulatoryConfiguredOutput(prev),
+        });
+        nextDraft = propagated.draft;
+      }
+      // Keep sections catalog synchronized if recordSection changed in Classic Editor
+      if (patch.recordSection && prevField && patch.recordSection !== prevField.recordSection) {
+        nextDraft = {
+          ...nextDraft,
+          sections: reconcileSectionsWithFields(nextDraft),
+        };
+      }
+      return nextDraft;
     });
   };
 
@@ -3072,6 +3200,119 @@ export const VisualOutputBuilderView: React.FC = () => {
       {/* STEP 2: ESTRUCTURA DEL ARCHIVO */}
       {builderStep === 2 && (
         <div className="space-y-4">
+          {/* Step 2 Mode Switcher: Interactive Visual Diagrammer vs Classic Tabular Editor */}
+          <div className="bg-white border border-slate-200 rounded-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[#0F1F38]">
+                Paso 2 · Estructura del archivo ({selectedOutputType.family})
+              </div>
+              <p className="text-[11px] text-slate-600">
+                {step2ViewMode === 'diagrammer'
+                  ? 'Diagramador visual interactivo con manipulación directa, inspector contextual, comparación normativa y vista previa en vivo.'
+                  : 'Vista tabular clásica de campos y propiedades.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!isImmutable && (
+                <button
+                  type="button"
+                  onClick={() => setShowAnnexImportModal(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-slate-300 bg-white text-[#1E4E8C] hover:bg-blue-50 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Importar anexo TOTALiA®</span>
+                </button>
+              )}
+              <div
+                role="group"
+                aria-label="Modo de edición del Paso 2"
+                className="inline-flex rounded border border-slate-300 overflow-hidden bg-slate-50"
+              >
+                <button
+                  type="button"
+                  data-testid="step2-mode-diagrammer"
+                  onClick={() => handleRequestStep2ModeChange('diagrammer')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    step2ViewMode === 'diagrammer'
+                      ? 'bg-[#0F1F38] text-white'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>Diagramador visual</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="step2-mode-classic"
+                  onClick={() => handleRequestStep2ModeChange('classic')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap border-l border-slate-300 ${
+                    step2ViewMode === 'classic'
+                      ? 'bg-[#0F1F38] text-white'
+                      : 'text-slate-700 hover:bg-white'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span>Vista tabular clásica</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {showModeSwitchGuard && step2ViewMode === 'diagrammer' && (
+            <div
+              role="alert"
+              data-testid="step2-mode-switch-guard"
+              className="bg-amber-50 border border-amber-300 rounded-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+            >
+              <span>
+                Tienes <strong>{diagrammerUnconfirmedCount}</strong> cambio(s) sin confirmar en el
+                diagramador visual. Confirma la estructura primero o descarta esos cambios antes de
+                cambiar a la vista tabular clásica.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowModeSwitchGuard(false)}
+                  className="px-2.5 py-1 rounded bg-[#0F1F38] text-white hover:bg-[#1E4E8C] text-[11px] font-semibold cursor-pointer"
+                >
+                  Permanecer y confirmar
+                </button>
+                <button
+                  type="button"
+                  data-testid="step2-discard-and-switch-classic"
+                  onClick={() => {
+                    setShowModeSwitchGuard(false);
+                    setDiagrammerUnconfirmedCount(0);
+                    setStep2ViewMode('classic');
+                  }}
+                  className="px-2.5 py-1 rounded border border-amber-400 bg-white text-amber-900 hover:bg-amber-100 text-[11px] font-semibold cursor-pointer"
+                >
+                  Descartar y cambiar a vista clásica
+                </button>
+              </div>
+            </div>
+          )}
+
+          {step2ViewMode === 'diagrammer' ? (
+            <VisualOutputDiagrammer
+              sourceOutput={draft}
+              family={selectedOutputType.family}
+              normativeSourceDocs={normativeSources}
+              activeContract={selectedDataContract}
+              baseOutput={variantIntegrity?.resolvedBase}
+              readOnlyPublished={isImmutable}
+              enforceNormativeProtection={
+                isRegulatoryVariant || isRegulatoryConfiguredOutput(draft)
+              }
+              initialSelectedFieldId={selectedFieldId}
+              onApplyToBuilderDraft={handleApplyDiagrammerWorkingCopy}
+              onUnconfirmedStateChange={(_, pendingCount) =>
+                setDiagrammerUnconfirmedCount(pendingCount)
+              }
+              onRequestNewRevision={() => setShowRevisionModal(true)}
+            />
+          ) : (
+          <>
           {/* Family-Specific Visual Structure Representation Banner */}
           {selectedOutputType.family === 'TXT' && (
             <div className="bg-white border border-slate-200 rounded-md p-4 space-y-2.5">
@@ -3910,6 +4151,8 @@ export const VisualOutputBuilderView: React.FC = () => {
               {compiledResult.content}
             </pre>
           </div>
+          </>
+          )}
         </div>
       )}
 
