@@ -279,7 +279,7 @@ export async function generateAndDownloadWordManual(): Promise<void> {
           new Paragraph({
             bullet: { level: 0 },
             children: [
-              new TextRun({ text: '5. Ayúdame a crear / proponer campos: ', bold: true }),
+              new TextRun({ text: '5. Ayúdame a crear / proponer campos y crear la estructura visual correlativa: ', bold: true }),
               new TextRun('Plantillas estándar validadas.'),
             ],
           }),
