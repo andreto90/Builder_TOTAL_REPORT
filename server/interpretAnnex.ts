@@ -1,13 +1,29 @@
 import { createHash } from 'crypto';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
 import {
   validateAnnexInterpretationPayload,
+  type AnnexPackageDocumentRole,
+  type AnnexSourceDocumentSummary,
   type AnnexUploadKind,
   type NormativeAnnexInterpretation,
   type UninterpretedAnnexItem,
 } from '../src/domain/annexInterpreterTypes.ts';
+import {
+  evaluateAnnexSufficiency,
+  MAX_PACKAGE_DOCUMENTS,
+  MAX_PACKAGE_TOTAL_BYTES,
+  MIN_WRITTEN_ONLY_CHARS,
+} from '../src/domain/annexSufficiency.ts';
+import {
+  buildModelFallbackChain,
+  type TotaliaAnalysisPhase,
+} from '../src/domain/totaliaProgress.ts';
+import {
+  computeDocumentTextBudgets,
+  reconcileAnnexOutputCoherence,
+} from '../src/domain/annexCoherence.ts';
 
 export interface ComplementaryDocumentPayload {
   fileName: string;
@@ -16,12 +32,22 @@ export interface ComplementaryDocumentPayload {
   label?: string;
 }
 
-export interface InterpretAnnexRequestPayload {
+export interface ImportAnnexDocumentPayload {
   fileName: string;
   mimeType: string;
-  base64Data: string;
+  base64Data?: string;
+  buffer?: Buffer;
+  role?: AnnexPackageDocumentRole;
+  label?: string;
+}
+
+export interface InterpretAnnexRequestPayload {
+  fileName?: string;
+  mimeType?: string;
+  base64Data?: string;
   userNotes?: string;
   complementaryDocument?: ComplementaryDocumentPayload;
+  documents?: ImportAnnexDocumentPayload[];
 }
 
 export type TotaliaErrorCode =
@@ -63,22 +89,36 @@ export class TotaliaAnnexError extends Error {
   }
 }
 
+export interface TotaliaProgressCallbackEvent {
+  phase: TotaliaAnalysisPhase;
+  percent: number;
+  label: string;
+  detail?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  modelLabel?: string;
+}
+
 export interface InterpretAnnexOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   maxRetries?: number;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
+  onProgress?: (event: TotaliaProgressCallbackEvent) => void;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   randomFn?: () => number;
   generateContentFn?: (params: {
     parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }>;
     signal?: AbortSignal;
+    attempt?: number;
+    model?: string;
+    thinkingLevel?: 'low' | 'medium';
   }) => Promise<{ text?: string | null }>;
 }
 
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 90_000;
-const DEFAULT_MAX_RETRIES = 2; // Up to 3 total attempts (initial + 2 retries)
+const DEFAULT_MAX_RETRIES = 3; // Up to 4 attempts across primary + high-availability fallback model
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 10_000;
 
@@ -267,11 +307,32 @@ function classifyUploadFile(
         : 'image/jpeg';
     return { ok: true, kind: 'image', normalizedMimeType: imgMime };
   }
+  if (
+    ext === '.txt' ||
+    ext === '.csv' ||
+    ext === '.xml' ||
+    ext === '.xsd' ||
+    ext === '.json' ||
+    ext === '.md' ||
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/xml' ||
+    mimeType === 'application/json'
+  ) {
+    const txtMime =
+      ext === '.csv'
+        ? 'text/csv'
+        : ext === '.xml' || ext === '.xsd'
+        ? 'application/xml'
+        : ext === '.json'
+        ? 'application/json'
+        : 'text/plain';
+    return { ok: true, kind: 'text_spec', normalizedMimeType: txtMime };
+  }
 
   return {
     ok: false,
     error:
-      'Formato no soportado. Cargue un archivo PDF (.pdf), Word (.docx / .doc), Excel (.xlsx / .xls) o imagen (.png, .jpg, .webp).',
+      'Formato no soportado. Cargue PDF (.pdf), Word (.docx / .doc), Excel (.xlsx / .xls), texto técnico (.txt, .csv, .xml, .xsd, .json, .md) o imagen (.png, .jpg, .webp).',
   };
 }
 
@@ -871,6 +932,49 @@ const ANNEX_INTERPRETATION_SCHEMA = {
         required: ['category', 'aspect', 'reason', 'recommendedAction'],
       },
     },
+    sufficiencyAssessment: {
+      type: Type.OBJECT,
+      properties: {
+        status: {
+          type: Type.STRING,
+          enum: ['Suficiente', 'Parcial', 'Insuficiente'],
+        },
+        formatRationale: { type: Type.STRING },
+        coherenceSummary: { type: Type.STRING },
+        foundItems: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              area: { type: Type.STRING },
+              detail: { type: Type.STRING },
+              sourceRef: { type: Type.STRING },
+            },
+            required: ['area', 'detail'],
+          },
+        },
+        missingRequirements: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              area: { type: Type.STRING },
+              detail: { type: Type.STRING },
+              impact: { type: Type.STRING, enum: ['Bloqueante', 'Recomendado'] },
+              suggestedInput: { type: Type.STRING },
+            },
+            required: ['area', 'detail', 'impact', 'suggestedInput'],
+          },
+        },
+      },
+      required: [
+        'status',
+        'formatRationale',
+        'coherenceSummary',
+        'foundItems',
+        'missingRequirements',
+      ],
+    },
   },
   required: [
     'summary',
@@ -883,19 +987,65 @@ const ANNEX_INTERPRETATION_SCHEMA = {
     'deliveryRequirements',
     'documentaryContradictions',
     'uninterpretedItems',
+    'sufficiencyAssessment',
   ],
 };
 
-function buildSystemPrompt(
-  fileName: string,
-  userNotes?: string,
-  complementaryFileName?: string
-): string {
-  const dualDocRules = complementaryFileName
+interface PreparedDocument {
+  fileName: string;
+  role: AnnexPackageDocumentRole;
+  kind: AnnexUploadKind;
+  normalizedMimeType: string;
+  cleanBase64: string;
+  buffer: Buffer;
+  sha256: string;
+  sizeBytes: number;
+}
+
+function normalizeDocRole(
+  rawRole: string | undefined,
+  fallback: AnnexPackageDocumentRole
+): AnnexPackageDocumentRole {
+  const valid: AnnexPackageDocumentRole[] = [
+    'Anexo normativo oficial',
+    'Documento técnico / especificación',
+    'Análisis regulatorio interno',
+    'Circular / instructivo',
+    'Plantilla / archivo de ejemplo',
+  ];
+  if (rawRole && valid.includes(rawRole as AnnexPackageDocumentRole)) {
+    return rawRole as AnnexPackageDocumentRole;
+  }
+  return fallback;
+}
+
+function buildSystemPrompt(params: {
+  documents: Array<{ fileName: string; role: AnnexPackageDocumentRole }>;
+  userNotes?: string;
+  isClassicScenarioB: boolean;
+  primaryFileName: string;
+  complementaryFileName?: string;
+}): string {
+  const {
+    documents,
+    userNotes,
+    isClassicScenarioB,
+    primaryFileName,
+    complementaryFileName,
+  } = params;
+
+  const hasMultipleDocs = documents.length > 1;
+  const isWrittenOnly = documents.length === 0;
+
+  const sourceListDesc = isWrittenOnly
+    ? 'especificaciones escritas proporcionadas directamente por el usuario (sin archivos adjuntos)'
+    : documents.map((d, idx) => `Documento ${idx + 1} [${d.role}]: "${d.fileName}"`).join(' + ');
+
+  const multiSourceRules = isClassicScenarioB && complementaryFileName
     ? `
 REGLAS ESPECIALES DE ESCENARIO B (ANEXO OFICIAL + ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO):
 - Recibes DOS documentos diferenciados:
-  1. DOCUMENTO 1 [FUENTE OFICIAL — ANEXO NORMATIVO]: "${fileName}" (autoridad normativa primaria).
+  1. DOCUMENTO 1 [FUENTE OFICIAL — ANEXO NORMATIVO]: "${primaryFileName}" (autoridad normativa primaria).
   2. DOCUMENTO 2 [ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO]: "${complementaryFileName}" (material de apoyo/interpretación interna; NUNCA reemplaza la norma oficial).
 - Para CADA campo y validación indica con exactitud su origen en "sourceOrigin":
   * "Anexo oficial": definido únicamente en el anexo normativo oficial.
@@ -906,44 +1056,76 @@ REGLAS ESPECIALES DE ESCENARIO B (ANEXO OFICIAL + ANÁLISIS REGULATORIO INTERNO 
   1. Regístrala explícitamente en "documentaryContradictions" indicando el valor del anexo oficial, el valor del análisis interno, ambas ubicaciones y la recomendación de resolución.
   2. Marca el campo o validación con "evidenceLevel": "Contradictorio" y "sourceOrigin": "En conflicto (Oficial vs. Interno)".
   3. Conserva el valor del anexo oficial como referencia primaria, señalando claramente el contraste del análisis interno en "evidenceNote".`
+    : hasMultipleDocs
+    ? `
+REGLAS DE SÍNTESIS MULTI-DOCUMENTO COHERENTE (${documents.length} DOCUMENTOS EN EL PAQUETE):
+- Recibes múltiples insumos que se complementan entre sí:
+${documents.map((d, idx) => `  ${idx + 1}. [${d.role}] "${d.fileName}"`).join('\n')}
+- Jerarquía normativa de prevalencia:
+  1. "Anexo normativo oficial" y "Circular / instructivo" son la autoridad normativa primaria ("sourceOrigin": "Anexo oficial", elegibles para "normativeProtected": true).
+  2. "Documento técnico / especificación" aporta precisiones técnicas (nombres técnicos, tipos, longitudes, máscaras, XML/XSD, delimitadores). Si confirma al anexo oficial usa "Ambos (coincidente)"; si complementa sin contradecir, documenta su archivo exacto en "documentLocation".
+  3. "Análisis regulatorio interno", "Plantilla / archivo de ejemplo" y las notas escritas del usuario clarifican contexto e implementación ("Análisis interno complementario" si solo viene del análisis interno; NUNCA sustituyen una exigencia oficial ni se marcan como "normativeProtected": true sin respaldo oficial).
+- Si DOS o más fuentes se contradicen en formato, delimitador, longitud, tipo, obligatoriedad o reglas:
+  1. Registra cada conflicto en "documentaryContradictions" citando los archivos y valores enfrentados.
+  2. Conserva la autoridad de mayor jerarquía en el campo propuesto y señala el conflicto en "evidenceLevel": "Contradictorio" y "evidenceNote".
+- Sintetiza todos los insumos en UNA sola propuesta técnica coherente (formato, delimitador, secciones, campos y validaciones consistentes entre sí).`
+    : isWrittenOnly
+    ? `
+REGLAS PARA ESPECIFICACIÓN ESCRITA SIN ARCHIVOS ADJUNTOS:
+- El usuario aportó únicamente datos escritos y aclaraciones técnicas.
+- Analiza rigurosamente lo que el texto especifica y extrae únicamente los metadatos, formato, campos y reglas respaldados por el texto.
+- Marca "normativeProtected": false (a menos que el usuario cite una norma oficial explícita) y usa "documentLocation": "Especificación escrita del usuario".
+- Si el texto es insuficiente para definir el formato o las columnas del archivo de salida, NO inventes campos ni valores: deja "suggestedFields" solo con los campos realmente descritos (o vacío [] si no hay) y detalla con precisión qué se encontró y qué falta en "sufficiencyAssessment".`
     : `
-- En este análisis de Escenario A (solo anexo normativo oficial "${fileName}"), asigna "sourceOrigin": "Anexo oficial" a todos los elementos extraídos del documento, y deja "documentaryContradictions" vacío [] salvo que el propio anexo contenga contradicciones internas entre sus secciones.`;
+- En este análisis de Escenario A (documento principal "${primaryFileName}"), asigna "sourceOrigin": "Anexo oficial" a los elementos extraídos del documento, y deja "documentaryContradictions" vacío [] salvo que el propio documento contenga contradicciones internas entre sus secciones.`;
 
   return `Eres TOTALiA®, el motor inteligente de arquitectura regulatoria de TÓTAL REPORT®.
-Tu misión es analizar un anexo normativo regulatorio real o técnico cargado por el usuario (archivo "${fileName}"${
-    complementaryFileName ? ` + análisis regulatorio interno complementario "${complementaryFileName}"` : ''
-  }) y proponer la estructura normalizada completa de la salida de datos junto con sus secciones, tipos de registro, parámetros técnicos, valores permitidos, validaciones, restricciones de protección normativa y condiciones de entrega, en español técnico preciso.
+Tu misión es analizar de forma coherente los insumos proporcionados por el usuario (${sourceListDesc}) y proponer el formato adecuado junto con la estructura normalizada esperada de la salida de datos (secciones, tipos de registro, parámetros técnicos, valores permitidos, validaciones, restricciones de protección normativa y condiciones de entrega), en español técnico preciso.
 
-REGLAS ESTRICTAS DE VERACIDAD Y TRANSPARENCIA (CERO INVENCIÓN):
-1. Extrae únicamente lo que esté explícitamente documentado o claramente deducible en el documento adjunto. NUNCA inventes campos, longitudes, obligatoriedad, valores permitidos, reglas, canales, empaquetados, firmas, cifrados ni referencias de páginas o numerales inexistentes.
-2. Si una propiedad de un campo NO aparece o no puede determinarse con certeza en el documento (por ejemplo: longitud, precisión, escala, obligatoriedad, máscara de fecha, valores permitidos de catálogo o posiciones):
+REGLAS ESTRICTAS DE VERACIDAD, COHERENCIA Y SUFICIENCIA (CERO INVENCIÓN):
+1. Extrae únicamente lo que esté explícitamente documentado o claramente deducible en los insumos proporcionados. NUNCA inventes campos, longitudes, obligatoriedad, valores permitidos, reglas, canales, empaquetados, firmas, cifrados ni referencias de páginas o numerales inexistentes.
+2. Si una propiedad de un campo NO aparece o no puede determinarse con certeza en los insumos (por ejemplo: longitud, precisión, escala, obligatoriedad, máscara de fecha, valores permitidos de catálogo o posiciones):
    - NO inventes un valor regulatorio de relleno.
    - Si falta la longitud, pon "length": 0; si falta obligatoriedad explícita, pon "requiredSpecified": false; si faltan valores permitidos, deja "allowedValues": [].
    - Registra el nombre de cada propiedad faltante en "pendingAttributes" (ej. ["length", "formatMask", "required", "allowedValues", "precision", "scale"]) y clasifica "evidenceLevel": "Pendiente" cuando el campo requiera definición faltante.
    - Reporta también las ausencias estructurales en "uninterpretedItems" indicando category, aspect, reason y recommendedAction.
-3. Preserva estrictamente el orden normativo y las secciones / tipos de registro:
+3. EVALUACIÓN EXPLÍCITA DE SUFICIENCIA Y COHERENCIA ("sufficiencyAssessment" — OBLIGATORIO):
+   - Evalúa honestamente si la información recibida alcanza para configurar la salida regulatoria:
+     * "status": "Suficiente" (si se identificó formato coherente + campos y parámetros clave sin vacíos bloqueantes), "Parcial" (si hay estructura preliminar pero faltan longitudes, separador, máscaras, organismo, validaciones o hay contradicciones), o "Insuficiente" (si NO hay diccionario de campos ni estructura suficiente para proponer la salida).
+     * "formatRationale": explica en 1-2 oraciones por qué se recomienda exactamente esa familia técnica (CSV, TXT, XML, XBRL, XLSX, PDF, AVRO) y su separador/codificación según los documentos/notas.
+     * "coherenceSummary": explica cómo se integraron y validaron entre sí las distintas fuentes (anexo, documento técnico, análisis regulatorio y datos escritos), o señala si hubo inconsistencias.
+     * "foundItems": lista concreta de lo que SÍ encontró TOTALiA® (área, detalle verificado y referencia al archivo o texto fuente).
+     * "missingRequirements": lista concreta de lo que FALTA para completar la configuración (área, detalle exacto de la ausencia, impacto "Bloqueante" o "Recomendado", y "suggestedInput" indicando qué documento o dato escrito conviene aportar). Si no falta nada relevante, devuelve [].
+   - Garantiza COHERENCIA ESTRICTA CON LA ESTRUCTURA EXIGIDA POR EL ENTE DE CONTROL ("recommendedFamily", "delimiter", "encoding", "includeHeader", "hasHeaderRecord", "hasFooterControlRecord", "suggestedSections", "suggestedFields" y "fileNamePattern"):
+     * Primero identifica con exactitud qué tipo de archivo físico exige el ente de control en los documentos (archivo plano posicional TXT de ancho fijo, archivo plano delimitado TXT o CSV, XML/XSD, XBRL, XLSX, PDF o AVRO) y alinea TODOS los campos de "suggestedOutputConfig" a esa definición oficial.
+     * Si el ente de control define posiciones de inicio y fin (ej. Pos 1–10, Pos 11–18) o longitud fija por columna, DEBES recomendar "recommendedFamily": "TXT" y "delimiter": "Ancho fijo" (NUNCA "CSV"), y extraer "startPosition", "endPosition" y "length" exactos.
+     * Si recomiendas CSV, usa un delimitador real (";", ",", "|" o "\\t") documentado en los insumos, NUNCA "Ancho fijo" ni "N/A". Además evita colisión entre separador "," y separador decimal ",".
+     * Si recomiendas XML o XBRL, usa "delimiter": "N/A" e informa "xmlRootElement" y "xmlNamespace" si constan en las fuentes, o repórtalos como faltantes si no aparecen.
+     * Si el ente de control exige registros diferenciados (ej. Tipo 1 Cabecera / Encabezado, Tipo 2 Detalle, Tipo 9 Cierre / Totales), DEBES incluir CADA sección en "suggestedSections" con su "recordTypeCode", asignar cada campo a su "recordSection" y "recordTypeCode" exactos, y activar "hasHeaderRecord": true / "hasFooterControlRecord": true / "includeControlTotals": true en coherencia.
+     * Alinea la extensión de "fileNamePattern" con "recommendedFamily" (.txt, .csv, .xml, .xbrl, .xlsx, .pdf).
+4. Preserva estrictamente el orden normativo y las secciones / tipos de registro:
    - Lista en "suggestedSections" cada sección y tipo de registro detectado (Cabecera, Detalle, Cierre / Totales, Nodo raíz / Hecho) con su código de tipo de registro ("recordTypeCode", ej. "Tipo 1", "01", "" si no aplica).
-   - Asigna "normativeOrder" consecutivo (1, 2, 3...) exactamente en el orden en que aparecen en el anexo normativo.
-   - Para archivos posicionales o cuando el anexo especifique posiciones, extrae tanto "startPosition" como "endPosition" exactos (o 0 si no aplica).
-   - Extrae "allowedValues" (arreglo de códigos/valores válidos explícitos en el anexo, o [] si no hay dominio enumerado) y "allowedValuesNote".
-4. Clasificación de evidencia ("evidenceLevel"), protección normativa ("normativeProtected", "normativeProtectionReason") y trazabilidad ("documentLocation", "evidenceNote") para CADA campo, validación y condición de entrega:
-   - "Explícito": el requisito aparece expresamente indicado en el documento adjunto.
+   - Asigna "normativeOrder" consecutivo (1, 2, 3...) exactamente en el orden en que aparecen en las fuentes.
+   - Para archivos posicionales o cuando la fuente especifique posiciones, extrae tanto "startPosition" como "endPosition" exactos (o 0 si no aplica).
+   - Extrae "allowedValues" (arreglo de códigos/valores válidos explícitos, o [] si no hay dominio enumerado) y "allowedValuesNote".
+5. Clasificación de evidencia ("evidenceLevel"), protección normativa ("normativeProtected", "normativeProtectionReason") y trazabilidad ("documentLocation", "evidenceNote") para CADA campo, validación y condición de entrega:
+   - "Explícito": el requisito aparece expresamente indicado en el documento/texto adjunto.
    - "Inferido": se deduce técnicamente a partir del contexto o ejemplos, pero requiere confirmación humana.
    - "Contradictorio": dos secciones o documentos expresan valores o reglas incompatibles entre sí.
-   - "Pendiente": se menciona el concepto pero falta definición exacta en el documento.
-   - Marca "normativeProtected": true únicamente cuando el campo o validación sea una exigencia explícita del anexo normativo oficial; explica brevemente el motivo en "normativeProtectionReason".
-   - En "documentLocation" indica únicamente la ubicación verificable en el documento (ej. "Página 3, Tabla 2, fila 4", "Numeral 4.2", "Hoja Estructura, fila 8") o "No especificada en el documento" si no hay referencia identificable.
-5. Para "deliveryRequirements" (solo documenta lo que figure en el anexo):
+   - "Pendiente": se menciona el concepto pero falta definición exacta en los insumos.
+   - Marca "normativeProtected": true únicamente cuando el campo o validación sea una exigencia explícita de una fuente normativa oficial; explica brevemente el motivo en "normativeProtectionReason".
+   - En "documentLocation" indica únicamente la ubicación verificable (ej. "anexo_oficial.pdf · Página 3, Tabla 2", "diccionario_tecnico.xlsx · Hoja Campos, fila 8", "Especificación escrita del usuario") o "No especificada en el documento".
+6. Para "deliveryRequirements" (solo documenta lo que figure en los insumos):
    - Detecta si la entrega exige múltiples archivos ("isMultiFile": true) y lista cada archivo en "packageFiles" con su rol, cardinalidad, patrón de nombre y descripción. Si es un solo archivo, deja "isMultiFile": false y "packageFiles": [].
    - Detecta empaquetado ("Sin empaquetar", "ZIP", "GZIP") y tamaño máximo en MB ("maxPackageSizeMb": 0 si no se menciona).
    - Detecta exigencia de firma digital, cifrado, canal de transmisión, convenciones de nombrado y restricciones particulares.
-   - Si el documento NO menciona condiciones de empaquetado, firma, cifrado o transmisión, deja los valores neutros y repórtalo en "uninterpretedItems" bajo "Transmisión y nomenclatura".
-6. Para "recommendedFamily": TXT (ancho fijo o multirregistro), CSV (delimitado por ';', ',', '|' o tabulador), XML (XML/XSD/SOAP), XBRL, AVRO, XLSX o PDF.
-7. Para "fileNamePattern", usa variables válidas de TÓTAL REPORT® cuando corresponda (ej. "{entidad}_{formato}_{periodo}_v{version}.{ext}" o el patrón oficial del anexo).
-8. Para campos decimales explícitos, asigna precision y scale según el anexo; para campos no decimales pon precision: 0 y scale: 0.
-9. Para "technicalName", usa snake_case sin tildes ni caracteres especiales.
-10. En "detectedDocumentMeta", extrae "documentVersion" y "publicationDate" (YYYY-MM-DD si aparece o "" si no figura).${dualDocRules}
-${userNotes && userNotes.trim() ? `\nNOTAS ADICIONALES DEL USUARIO:\n${userNotes.trim()}\n` : ''}
+   - Si los insumos NO mencionan condiciones de empaquetado, firma, cifrado o transmisión, deja los valores neutros y repórtalo en "uninterpretedItems" bajo "Transmisión y nomenclatura".
+7. Para "recommendedFamily": TXT (ancho fijo o multirregistro), CSV (delimitado por ';', ',', '|' o tabulador), XML (XML/XSD/SOAP), XBRL, AVRO, XLSX o PDF.
+8. Para "fileNamePattern", usa variables válidas de TÓTAL REPORT® cuando corresponda (ej. "{entidad}_{formato}_{periodo}_v{version}.{ext}" o el patrón oficial).
+9. Para campos decimales explícitos, asigna precision y scale según la fuente; para campos no decimales pon precision: 0 y scale: 0.
+10. Para "technicalName", usa snake_case sin tildes ni caracteres especiales.
+11. En "detectedDocumentMeta", extrae "documentVersion" y "publicationDate" (YYYY-MM-DD si aparece o "" si no figura).${multiSourceRules}
+${userNotes && userNotes.trim() ? `\nDATOS ESCRITOS Y ACLARACIONES TÉCNICAS DEL USUARIO:\n${userNotes.trim()}\n` : ''}
 Devuelve ÚNICAMENTE el objeto JSON conforme al schema.`;
 }
 
@@ -951,103 +1133,192 @@ export async function interpretNormativeAnnex(
   payload: InterpretAnnexRequestPayload,
   options: InterpretAnnexOptions = {}
 ): Promise<NormativeAnnexInterpretation> {
+  const incomingDocsCount =
+    Array.isArray(payload.documents) && payload.documents.length > 0
+      ? payload.documents.length
+      : (payload.fileName ? 1 : 0) + (payload.complementaryDocument ? 1 : 0);
+
   const {
     signal,
-    timeoutMs = payload.complementaryDocument ? 110_000 : DEFAULT_ATTEMPT_TIMEOUT_MS,
+    timeoutMs = incomingDocsCount > 1 ? 120_000 : DEFAULT_ATTEMPT_TIMEOUT_MS,
     maxRetries = DEFAULT_MAX_RETRIES,
     baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
     maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
+    onProgress,
     sleepFn = sleepWithAbort,
     randomFn = Math.random,
     generateContentFn,
   } = options;
 
+  const emitProgress = (event: TotaliaProgressCallbackEvent) => {
+    try {
+      onProgress?.(event);
+    } catch {
+      // Never allow progress listener errors to break interpretation
+    }
+  };
+
   if (signal?.aborted) {
     throw new TotaliaAnnexError({
       statusCode: 499,
       code: 'REQUEST_CANCELLED',
-      message: 'La interpretación documental con TOTALiA® fue cancelada antes de iniciar.',
+      message: 'La interpretación documental con TOTALiA® fue cancelada por el usuario.',
       retryable: false,
       attempts: 0,
     });
   }
 
-  const cleanName = (payload.fileName || '').trim();
-  const cleanBase64 = (payload.base64Data || '').replace(/^data:[^;]+;base64,/, '').trim();
-  if (!cleanName || !cleanBase64) {
-    throw new TotaliaAnnexError({
-      statusCode: 400,
-      code: 'INVALID_INPUT',
-      message: 'Debe adjuntar un archivo válido con su contenido.',
-      retryable: false,
-      attempts: 0,
-    });
-  }
+  emitProgress({
+    phase: 'extracting',
+    percent: 14,
+    label: 'Validando insumos recibidos...',
+    detail:
+      incomingDocsCount > 0
+        ? `Verificando integridad y formato de ${incomingDocsCount} documento(s)...`
+        : 'Verificando especificaciones escritas ingresadas...',
+  });
 
-  const buffer = Buffer.from(cleanBase64, 'base64');
-  const validation = classifyUploadFile(cleanName, payload.mimeType || '', buffer.length);
-  if (!validation.ok) {
-    throw new TotaliaAnnexError({
-      statusCode: 400,
-      code: 'INVALID_INPUT',
-      message: validation.error,
-      retryable: false,
-      attempts: 0,
-    });
-  }
+  const cleanUserNotes = (payload.userNotes || '').trim();
+  const rawDocs: ImportAnnexDocumentPayload[] = [];
 
-  // Optional Scenario B: complementary internal regulatory analysis document
-  let compInfo:
-    | {
-        cleanName: string;
-        cleanBase64: string;
-        buffer: Buffer;
-        kind: AnnexUploadKind;
-        normalizedMimeType: string;
-        sha256: string;
-      }
-    | undefined;
-
-  if (payload.complementaryDocument) {
-    const compName = (payload.complementaryDocument.fileName || '').trim();
-    const compBase64 = (payload.complementaryDocument.base64Data || '')
+  if (Array.isArray(payload.documents) && payload.documents.length > 0) {
+    rawDocs.push(...payload.documents);
+  } else {
+    const cleanName = (payload.fileName || '').trim();
+    const cleanBase64 = (payload.base64Data || '')
       .replace(/^data:[^;]+;base64,/, '')
       .trim();
-    if (!compName || !compBase64) {
+    if (cleanName && cleanBase64) {
+      rawDocs.push({
+        fileName: cleanName,
+        mimeType: payload.mimeType || '',
+        base64Data: cleanBase64,
+        role: 'Anexo normativo oficial',
+      });
+    }
+    if (payload.complementaryDocument) {
+      rawDocs.push({
+        fileName: payload.complementaryDocument.fileName,
+        mimeType: payload.complementaryDocument.mimeType,
+        base64Data: payload.complementaryDocument.base64Data,
+        role: 'Análisis regulatorio interno',
+        label: payload.complementaryDocument.label,
+      });
+    }
+  }
+
+  if (rawDocs.length === 0 && cleanUserNotes.length < MIN_WRITTEN_ONLY_CHARS) {
+    throw new TotaliaAnnexError({
+      statusCode: 400,
+      code: 'INVALID_INPUT',
+      message: `Debe adjuntar al menos un archivo válido o proporcionar especificaciones escritas de al menos ${MIN_WRITTEN_ONLY_CHARS} caracteres.`,
+      retryable: false,
+      attempts: 0,
+    });
+  }
+
+  if (rawDocs.length > MAX_PACKAGE_DOCUMENTS) {
+    throw new TotaliaAnnexError({
+      statusCode: 400,
+      code: 'INVALID_INPUT',
+      message: `Se excedió el máximo de ${MAX_PACKAGE_DOCUMENTS} documentos por solicitud de análisis.`,
+      retryable: false,
+      attempts: 0,
+    });
+  }
+
+  const preparedDocs: PreparedDocument[] = [];
+  let cumulativeBytes = 0;
+
+  for (let idx = 0; idx < rawDocs.length; idx++) {
+    const rawDoc = rawDocs[idx];
+    const docName = (rawDoc.fileName || '').trim();
+    const hasBuffer = Buffer.isBuffer(rawDoc.buffer) && rawDoc.buffer.length > 0;
+    const docBase64 = hasBuffer
+      ? ''
+      : (rawDoc.base64Data || '')
+          .replace(/^data:[^;]+;base64,/, '')
+          .trim();
+    if (!docName || (!hasBuffer && !docBase64)) {
       throw new TotaliaAnnexError({
         statusCode: 400,
         code: 'INVALID_INPUT',
         message:
-          'El documento complementario de análisis interno debe contener nombre y contenido válidos.',
+          idx === 1 && payload.complementaryDocument
+            ? 'El documento complementario de análisis interno debe contener nombre y contenido válidos.'
+            : `El documento #${idx + 1} debe contener nombre y contenido válidos.`,
         retryable: false,
         attempts: 0,
       });
     }
-    const compBuffer = Buffer.from(compBase64, 'base64');
-    const compValidation = classifyUploadFile(
-      compName,
-      payload.complementaryDocument.mimeType || '',
-      compBuffer.length
-    );
-    if (!compValidation.ok) {
+    const docBuffer = hasBuffer ? rawDoc.buffer! : Buffer.from(docBase64, 'base64');
+    const docValidation = classifyUploadFile(docName, rawDoc.mimeType || '', docBuffer.length);
+    if (!docValidation.ok) {
       throw new TotaliaAnnexError({
         statusCode: 400,
         code: 'INVALID_INPUT',
-        message: `Documento complementario inválido: ${compValidation.error}`,
+        message:
+          idx === 1 && payload.complementaryDocument
+            ? `Documento complementario inválido: ${docValidation.error}`
+            : `Documento "${docName}" inválido: ${docValidation.error}`,
         retryable: false,
         attempts: 0,
       });
     }
-    compInfo = {
-      cleanName: compName,
-      cleanBase64: compBase64,
-      buffer: compBuffer,
-      kind: compValidation.kind,
-      normalizedMimeType: compValidation.normalizedMimeType,
-      sha256: `sha256:${createHash('sha256').update(compBuffer).digest('hex')}`,
-    };
+    cumulativeBytes += docBuffer.length;
+    if (cumulativeBytes > MAX_PACKAGE_TOTAL_BYTES) {
+      throw new TotaliaAnnexError({
+        statusCode: 400,
+        code: 'INVALID_INPUT',
+        message: `El tamaño acumulado de los documentos supera el límite permitido de ${Math.round(
+          MAX_PACKAGE_TOTAL_BYTES / (1024 * 1024)
+        )} MB.`,
+        retryable: false,
+        attempts: 0,
+      });
+    }
+
+    const fallbackRole: AnnexPackageDocumentRole =
+      idx === 0 ? 'Anexo normativo oficial' : 'Documento técnico / especificación';
+    const resolvedBase64 =
+      docValidation.kind === 'pdf' || docValidation.kind === 'image'
+        ? hasBuffer
+          ? docBuffer.toString('base64')
+          : docBase64
+        : '';
+    preparedDocs.push({
+      fileName: docName,
+      role: normalizeDocRole(rawDoc.role, fallbackRole),
+      kind: docValidation.kind,
+      normalizedMimeType: docValidation.normalizedMimeType,
+      cleanBase64: resolvedBase64,
+      buffer: docBuffer,
+      sha256: `sha256:${createHash('sha256').update(docBuffer).digest('hex')}`,
+      sizeBytes: docBuffer.length,
+    });
   }
 
+  // Resolve primary document & optional internal analysis complementary document for Scenario A/B compatibility
+  const primaryDoc =
+    preparedDocs.find(
+      (d) => d.role === 'Anexo normativo oficial' || d.role === 'Circular / instructivo'
+    ) || preparedDocs[0];
+
+  const complementaryDoc = primaryDoc
+    ? preparedDocs.find(
+        (d) => d !== primaryDoc && d.role === 'Análisis regulatorio interno'
+      )
+    : undefined;
+
+  const isClassicScenarioB =
+    preparedDocs.length === 2 &&
+    Boolean(primaryDoc) &&
+    Boolean(complementaryDoc) &&
+    (Boolean(payload.complementaryDocument) ||
+      (primaryDoc.role === 'Anexo normativo oficial' &&
+        complementaryDoc!.role === 'Análisis regulatorio interno'));
+
+  const isUsingDefaultGemini = !generateContentFn;
   let defaultGenerateFn = generateContentFn;
   if (!defaultGenerateFn) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -1071,11 +1342,28 @@ export async function interpretNormativeAnnex(
       },
     });
 
-    defaultGenerateFn = async ({ parts: reqParts }) => {
+    defaultGenerateFn = async ({
+      parts: reqParts,
+      signal: attemptSignal,
+      model = 'gemini-4-hydrogen',
+      thinkingLevel,
+    }) => {
+      const thinkingConfig =
+        thinkingLevel && model.startsWith('gemini-4-')
+          ? {
+              thinkingLevel:
+                thinkingLevel === 'low'
+                  ? ThinkingLevel.LOW
+                  : ThinkingLevel.MEDIUM,
+            }
+          : undefined;
+
       const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model,
         contents: [{ role: 'user', parts: reqParts }],
         config: {
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+          ...(attemptSignal ? { abortSignal: attemptSignal } : {}),
           responseMimeType: 'application/json',
           responseSchema: ANNEX_INTERPRETATION_SCHEMA,
         },
@@ -1085,26 +1373,37 @@ export async function interpretNormativeAnnex(
   }
 
   const preWarnings: UninterpretedAnnexItem[] = [];
-  const promptText = buildSystemPrompt(
-    cleanName,
-    payload.userNotes,
-    compInfo?.cleanName
-  );
+  const promptText = buildSystemPrompt({
+    documents: preparedDocs.map((d) => ({ fileName: d.fileName, role: d.role })),
+    userNotes: cleanUserNotes || undefined,
+    isClassicScenarioB,
+    primaryFileName: primaryDoc?.fileName || 'Especificación escrita del usuario',
+    complementaryFileName: complementaryDoc?.fileName,
+  });
 
   // Build multimodal or extracted-text contents depending on upload type
   const parts: Array<
     { text: string } | { inlineData: { data: string; mimeType: string } }
   > = [{ text: promptText }];
 
-  const appendDocumentParts = async (doc: {
-    roleHeader: string;
-    fileName: string;
-    kind: AnnexUploadKind;
-    normalizedMimeType: string;
-    cleanBase64: string;
-    buffer: Buffer;
-  }) => {
-    parts.push({ text: `\n=== ${doc.roleHeader}: "${doc.fileName}" ===\n` });
+  const docBudgets = computeDocumentTextBudgets(
+    preparedDocs.map((d) => d.role),
+    {
+      singleDocCap: MAX_TEXT_CHARS,
+      multiDocTotalCap: 220_000,
+      minPerDoc: 8_000,
+      maxSampleDoc: 24_000,
+    }
+  );
+  const docBudgetMap = new Map<PreparedDocument, number>(
+    preparedDocs.map((doc, idx) => [doc, docBudgets[idx] ?? 18_000])
+  );
+
+  const extractedSourceTexts: string[] = [];
+
+  const appendDocumentParts = async (doc: PreparedDocument, roleHeader: string) => {
+    const docTextBudget = docBudgetMap.get(doc) ?? MAX_TEXT_CHARS;
+    parts.push({ text: `\n=== ${roleHeader}: "${doc.fileName}" ===\n` });
     if (doc.kind === 'pdf' || doc.kind === 'image') {
       parts.push({
         inlineData: {
@@ -1115,49 +1414,126 @@ export async function interpretNormativeAnnex(
     } else if (doc.kind === 'excel') {
       const extracted = extractExcelStructuredText(doc.buffer);
       preWarnings.push(...extracted.preWarnings);
+      const clipped =
+        extracted.text.length > docTextBudget
+          ? extracted.text.slice(0, docTextBudget) +
+            `\n[... contenido adicional de "${doc.fileName}" recortado por presupuesto multi-documento ...]`
+          : extracted.text;
+      if (clipped.trim()) extractedSourceTexts.push(clipped);
       parts.push({
-        text: `CONTENIDO EXTRAÍDO DEL ARCHIVO EXCEL ("${doc.fileName}"):\n\n${extracted.text}`,
+        text: `CONTENIDO EXTRAÍDO DEL ARCHIVO EXCEL ("${doc.fileName}"):\n\n${clipped}`,
       });
     } else if (doc.kind === 'word_docx') {
       const extracted = await extractDocxStructuredText(doc.buffer);
       preWarnings.push(...extracted.preWarnings);
+      const clipped =
+        extracted.text.length > docTextBudget
+          ? extracted.text.slice(0, docTextBudget) +
+            `\n[... contenido adicional de "${doc.fileName}" recortado por presupuesto multi-documento ...]`
+          : extracted.text;
+      if (clipped.trim()) extractedSourceTexts.push(clipped);
       parts.push({
-        text: `CONTENIDO EXTRAÍDO DEL DOCUMENTO WORD (.docx "${doc.fileName}"):\n\n${extracted.text}`,
+        text: `CONTENIDO EXTRAÍDO DEL DOCUMENTO WORD (.docx "${doc.fileName}"):\n\n${clipped}`,
       });
     } else if (doc.kind === 'word_doc') {
       const extracted = extractLegacyDocBestEffort(doc.buffer);
       preWarnings.push(...extracted.preWarnings);
+      const clipped =
+        extracted.text.length > docTextBudget
+          ? extracted.text.slice(0, docTextBudget) +
+            `\n[... contenido adicional de "${doc.fileName}" recortado por presupuesto multi-documento ...]`
+          : extracted.text;
+      if (clipped.trim()) extractedSourceTexts.push(clipped);
       parts.push({
         text: `CONTENIDO EXTRAÍDO EN MODO COMPATIBILIDAD DE ARCHIVO WORD HEREDADO (.doc "${doc.fileName}"):\n\n${
-          extracted.text ||
+          clipped ||
           '[No fue posible extraer texto legible suficiente del binario .doc.]'
+        }`,
+      });
+    } else if (doc.kind === 'text_spec') {
+      const rawText = doc.buffer.toString('utf8').trim();
+      const clipped =
+        rawText.length > docTextBudget
+          ? rawText.slice(0, docTextBudget) +
+            `\n[... archivo de texto "${doc.fileName}" recortado por extensión ...]`
+          : rawText;
+      if (clipped.trim()) extractedSourceTexts.push(clipped);
+      if (rawText.length > docTextBudget) {
+        preWarnings.push({
+          category: 'Legibilidad o formato del documento',
+          aspect: `Extensión del archivo de texto ("${doc.fileName}")`,
+          reason:
+            'El archivo de texto superó el límite de caracteres procesables en una sola pasada y se recortó el tramo final.',
+          recommendedAction:
+            'Verifique si existen definiciones adicionales al final del archivo o divídalo por sección.',
+        });
+      }
+      parts.push({
+        text: `CONTENIDO DEL ARCHIVO DE TEXTO / ESPECIFICACIÓN ("${doc.fileName}"):\n\n${
+          clipped || '[Archivo de texto sin contenido legible.]'
         }`,
       });
     }
   };
 
-  await appendDocumentParts({
-    roleHeader: 'DOCUMENTO 1 [FUENTE OFICIAL — ANEXO NORMATIVO]',
-    fileName: cleanName,
-    kind: validation.kind,
-    normalizedMimeType: validation.normalizedMimeType,
-    cleanBase64,
-    buffer,
-  });
-
-  if (compInfo) {
-    await appendDocumentParts({
-      roleHeader:
-        'DOCUMENTO 2 [ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO — NO REEMPLAZA LA FUENTE OFICIAL]',
-      fileName: compInfo.cleanName,
-      kind: compInfo.kind,
-      normalizedMimeType: compInfo.normalizedMimeType,
-      cleanBase64: compInfo.cleanBase64,
-      buffer: compInfo.buffer,
+  if (isClassicScenarioB && primaryDoc && complementaryDoc) {
+    emitProgress({
+      phase: 'extracting',
+      percent: 22,
+      label: `Extrayendo anexo oficial "${primaryDoc.fileName}" (1/2)...`,
+      detail: 'Preparando fuente normativa oficial para análisis comparativo.',
     });
+    await appendDocumentParts(
+      primaryDoc,
+      'DOCUMENTO 1 [FUENTE OFICIAL — ANEXO NORMATIVO]'
+    );
+    emitProgress({
+      phase: 'extracting',
+      percent: 32,
+      label: `Extrayendo análisis interno "${complementaryDoc.fileName}" (2/2)...`,
+      detail: 'Integrando documento complementario sin sustituir la norma oficial.',
+    });
+    await appendDocumentParts(
+      complementaryDoc,
+      'DOCUMENTO 2 [ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO — NO REEMPLAZA LA FUENTE OFICIAL]'
+    );
+  } else {
+    for (let i = 0; i < preparedDocs.length; i++) {
+      const doc = preparedDocs[i];
+      const extractPct = Math.round(
+        18 + ((i + 1) / Math.max(1, preparedDocs.length)) * 18
+      );
+      emitProgress({
+        phase: 'extracting',
+        percent: extractPct,
+        label: `Extrayendo contenido de "${doc.fileName}" (${i + 1}/${preparedDocs.length})...`,
+        detail: `Rol asignado: ${doc.role}`,
+      });
+      const header =
+        doc.role === 'Anexo normativo oficial'
+          ? `DOCUMENTO ${i + 1} [FUENTE OFICIAL — ANEXO NORMATIVO]`
+          : doc.role === 'Análisis regulatorio interno'
+          ? `DOCUMENTO ${i + 1} [ANÁLISIS REGULATORIO INTERNO COMPLEMENTARIO — NO REEMPLAZA LA FUENTE OFICIAL]`
+          : `DOCUMENTO ${i + 1} [${doc.role.toUpperCase()}]`;
+      await appendDocumentParts(doc, header);
+    }
   }
 
+  emitProgress({
+    phase: 'preparing',
+    percent: 40,
+    label: 'Consolidando paquete normativo y reglas de coherencia...',
+    detail:
+      preparedDocs.length > 0
+        ? `${preparedDocs.length} fuente(s) documental(es)${
+            cleanUserNotes ? ' + especificaciones escritas' : ''
+          } listas para inferencia.`
+        : 'Especificaciones escritas listas para inferencia estructural.',
+  });
+
   const boundedMaxRetries = Math.max(0, Math.min(4, maxRetries));
+  const modelPlan = buildModelFallbackChain({ maxRetries: boundedMaxRetries });
+  const totalPlannedAttempts = boundedMaxRetries + 1;
   let attempt = 0;
   let response: { text?: string | null } | null = null;
 
@@ -1173,9 +1549,26 @@ export async function interpretNormativeAnnex(
     }
 
     attempt += 1;
+    const planItem = modelPlan[Math.min(attempt - 1, modelPlan.length - 1)];
     const attemptController = new AbortController();
     const onParentAbort = () => attemptController.abort();
     signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    emitProgress({
+      phase: attempt === 1 ? 'analyzing' : 'retrying',
+      percent: Math.min(72, 46 + (attempt - 1) * 7),
+      label:
+        attempt === 1
+          ? 'Analizando estructura, campos y validaciones con TOTALiA®...'
+          : `Continuando análisis en ${planItem.label} (intento ${attempt}/${totalPlannedAttempts})...`,
+      detail:
+        attempt === 1
+          ? 'Evaluando formato recomendado, diccionario de campos, reglas de negocio y suficiencia.'
+          : 'Conmutación automática activa para garantizar continuidad del servicio.',
+      attempt,
+      maxAttempts: totalPlannedAttempts,
+      modelLabel: planItem.label,
+    });
 
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let didTimeout = false;
@@ -1230,7 +1623,13 @@ export async function interpretNormativeAnnex(
       });
 
       response = await Promise.race([
-        defaultGenerateFn({ parts, signal: attemptController.signal }),
+        defaultGenerateFn({
+          parts,
+          signal: attemptController.signal,
+          attempt,
+          model: planItem.model,
+          thinkingLevel: planItem.thinkingLevel,
+        }),
         timeoutPromise,
         abortPromise,
       ]);
@@ -1248,7 +1647,11 @@ export async function interpretNormativeAnnex(
 
       const upstreamStatus = extractUpstreamStatus(err);
       const retryAfterSec = extractRetryAfterSeconds(err);
-      const isTransientStatus = upstreamStatus === 429 || upstreamStatus === 503;
+      const isTransientStatus =
+        upstreamStatus === 429 ||
+        upstreamStatus === 503 ||
+        upstreamStatus === 502 ||
+        upstreamStatus === 500;
       const isTimeoutErr =
         didTimeout ||
         upstreamStatus === 504 ||
@@ -1258,11 +1661,37 @@ export async function interpretNormativeAnnex(
         (isTransientStatus || isTimeoutErr || isTransientNetworkError(err));
 
       if (canRetry) {
+        const nextPlanItem = modelPlan[Math.min(attempt, modelPlan.length - 1)];
+        const isSwitchingModel =
+          isUsingDefaultGemini && nextPlanItem.model !== planItem.model;
         const expDelay = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, attempt - 1));
-        const jitterMs = Math.round(Math.max(0, Math.min(1, randomFn())) * Math.min(400, expDelay * 0.4));
+        const jitterMs = Math.round(
+          Math.max(0, Math.min(1, randomFn())) * Math.min(400, expDelay * 0.4)
+        );
         const hintedDelayMs =
-          retryAfterSec !== undefined ? Math.min(maxBackoffMs, retryAfterSec * 1000) : 0;
-        const delayMs = Math.max(expDelay + jitterMs, hintedDelayMs);
+          !isSwitchingModel && retryAfterSec !== undefined
+            ? Math.min(maxBackoffMs, retryAfterSec * 1000)
+            : 0;
+        // When failing over to a distinct backup model on a 503 spike, switch fast (350ms)
+        const delayMs = isSwitchingModel
+          ? Math.min(350, expDelay)
+          : Math.max(expDelay + jitterMs, hintedDelayMs);
+
+        emitProgress({
+          phase: 'retrying',
+          percent: Math.min(74, 50 + attempt * 6),
+          label: isSwitchingModel
+            ? `Alta demanda temporal detectada · conmutando a ${nextPlanItem.label}...`
+            : `Reintentando conexión con TOTALiA® (intento ${attempt + 1}/${totalPlannedAttempts})...`,
+          detail:
+            upstreamStatus === 503
+              ? 'El motor principal reportó saturación momentánea (503). Reintento automático en curso.'
+              : 'Esperando respuesta estable del motor de interpretación...',
+          attempt: attempt + 1,
+          maxAttempts: totalPlannedAttempts,
+          modelLabel: nextPlanItem.label,
+        });
+
         await sleepFn(delayMs, signal);
         continue;
       }
@@ -1334,6 +1763,13 @@ export async function interpretNormativeAnnex(
     }
   }
 
+  emitProgress({
+    phase: 'validating',
+    percent: 88,
+    label: 'Validando esquema estructurado y evidencias normativas...',
+    detail: 'Verificando integridad de campos, longitudes, validaciones y coherencia.',
+  });
+
   const rawJson = response?.text;
   if (!rawJson || typeof rawJson !== 'string') {
     throw new TotaliaAnnexError({
@@ -1387,28 +1823,56 @@ export async function interpretNormativeAnnex(
     }
   }
 
-  // Full 256-bit cryptographic SHA-256 (64 lowercase hex chars) over exact uploaded file bytes
-  const sourceSha256 = `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
+  // Full 256-bit cryptographic SHA-256 (64 lowercase hex chars) over exact primary bytes (or written notes)
+  const resolvedSourceFileName =
+    primaryDoc?.fileName || 'Especificación escrita del usuario';
+  const resolvedSourceKind: AnnexUploadKind = primaryDoc?.kind || 'written_notes';
+  const sourceSha256 = primaryDoc
+    ? primaryDoc.sha256
+    : `sha256:${createHash('sha256').update(Buffer.from(cleanUserNotes, 'utf8')).digest('hex')}`;
 
-  return {
-    interpretationScenario: compInfo
+  const additionalSources: AnnexSourceDocumentSummary[] = preparedDocs.map((d) => ({
+    fileName: d.fileName,
+    role: d.role,
+    kind: d.kind,
+    sha256: d.sha256,
+    sizeBytes: d.sizeBytes,
+  }));
+
+  const baseInterpretation: NormativeAnnexInterpretation = {
+    interpretationScenario: complementaryDoc
       ? 'B_ANEXO_Y_ANALISIS_INTERNO'
       : 'A_ANEXO_OFICIAL',
-    sourceRole: 'Anexo normativo oficial',
-    sourceFileName: cleanName,
-    sourceKind: validation.kind,
+    sourceRole:
+      primaryDoc?.role === 'Análisis regulatorio interno'
+        ? 'Análisis regulatorio interno'
+        : 'Anexo normativo oficial',
+    sourceFileName: resolvedSourceFileName,
+    sourceKind: resolvedSourceKind,
     sourceSha256,
-    ...(compInfo
+    ...(complementaryDoc
       ? {
-          complementarySourceFileName: compInfo.cleanName,
-          complementarySourceKind: compInfo.kind,
-          complementarySourceSha256: compInfo.sha256,
+          complementarySourceFileName: complementaryDoc.fileName,
+          complementarySourceKind: complementaryDoc.kind,
+          complementarySourceSha256: complementaryDoc.sha256,
         }
       : {}),
+    ...(additionalSources.length > 0 ? { additionalSources } : {}),
+    ...(cleanUserNotes
+      ? {
+          writtenContextProvided: true,
+          writtenContextExcerpt:
+            cleanUserNotes.length > 260
+              ? `${cleanUserNotes.slice(0, 260)}…`
+              : cleanUserNotes,
+        }
+      : {}),
+    sufficiencyAssessment: parsed.sufficiencyAssessment,
     summary: parsed.summary || 'Análisis documental completado.',
     confidenceLevel: parsed.confidenceLevel || 'Media',
     detectedDocumentMeta: {
-      documentTitle: parsed.detectedDocumentMeta?.documentTitle || cleanName,
+      documentTitle:
+        parsed.detectedDocumentMeta?.documentTitle || resolvedSourceFileName,
       normativeReference: parsed.detectedDocumentMeta?.normativeReference || '',
       documentVersion: parsed.detectedDocumentMeta?.documentVersion || '',
       publicationDate: parsed.detectedDocumentMeta?.publicationDate || '',
@@ -1464,4 +1928,32 @@ export async function interpretNormativeAnnex(
       : [],
     uninterpretedItems: combinedUninterpreted,
   };
+
+  emitProgress({
+    phase: 'validating',
+    percent: 96,
+    label: 'Alineando coherencia de salida y suficiencia normativa...',
+    detail: 'Verificando familia, separador, secciones y hallazgos frente al ente de control.',
+  });
+
+  const { interpretation: coherentInterpretation } =
+    reconcileAnnexOutputCoherence(baseInterpretation, {
+      sourceTexts: extractedSourceTexts,
+      userNotes: cleanUserNotes,
+      fileNames: preparedDocs.map((d) => d.fileName),
+    });
+
+  const finalResult: NormativeAnnexInterpretation = {
+    ...coherentInterpretation,
+    sufficiencyAssessment: evaluateAnnexSufficiency(coherentInterpretation),
+  };
+
+  emitProgress({
+    phase: 'completed',
+    percent: 100,
+    label: 'Análisis completado por TOTALiA®',
+    detail: `${finalResult.suggestedFields.length} campo(s) y ${finalResult.suggestedValidations.length} validación(es) identificadas.`,
+  });
+
+  return finalResult;
 }

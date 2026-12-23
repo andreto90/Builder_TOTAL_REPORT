@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   ACCEPTED_ANNEX_INPUT_ATTR,
+  AnnexPackageDocumentRole,
   AppliedAnnexInterpretationResult,
   EvidenceClassificationLevel,
   GranularAnnexSelection,
@@ -37,6 +38,13 @@ import {
   resolveCanonicalCountry,
   validateAnnexUploadFile,
 } from '../domain/annexInterpreterTypes';
+import {
+  ANNEX_PACKAGE_DOCUMENT_ROLES,
+  MAX_PACKAGE_DOCUMENTS,
+  MIN_WRITTEN_ONLY_CHARS,
+  inferDocumentRoleFromFileName,
+  validateImportPackage,
+} from '../domain/annexSufficiency';
 import {
   analyzeVersionImpact,
   checkFormatDuplicateCandidates,
@@ -66,6 +74,25 @@ import {
 } from './NormalizedInterpretationReviewTabs';
 import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { TotaliaBrandLockup } from './TotalReportLogo';
+import { TotaliaSufficiencyCard } from './TotaliaSufficiencyCard';
+import {
+  TotaliaAnalysisProgressBar,
+  TotaliaUploadProgressBar,
+} from './TotaliaProgressBar';
+import {
+  classifyClientFetchError,
+  computeMonotonicProgress,
+  computeOverallUploadPercent,
+  parseNdjsonChunk,
+  type TotaliaAnalysisPhase,
+  type TotaliaStreamEvent,
+} from '../domain/totaliaProgress';
+import { extractFormatSettingsFromDraft } from '../domain/wizardStructurePreview';
+import type {
+  PersistedAttachedImportDoc,
+  TotaliaPersistedPackageState,
+} from '../domain/wizardSessionTypes';
+import { ProcessedStructureExportMenu } from './ProcessedStructureExportMenu';
 
 export interface ScenarioANewNormConfirmPayload {
   interpretation: NormativeAnnexInterpretation;
@@ -122,20 +149,124 @@ interface NormativeAnnexImportPanelProps {
   ) => void;
   onClose?: () => void;
   compact?: boolean;
+  persistedState?: TotaliaPersistedPackageState;
+  onPersistedStateChange?: (next: TotaliaPersistedPackageState) => void;
+  externalAnalyzeTrigger?: number;
 }
 
-function readFileAsBase64(file: File): Promise<string> {
+type AttachedImportDoc = PersistedAttachedImportDoc;
+
+interface AnalysisProgressState {
+  phase: TotaliaAnalysisPhase;
+  percent: number;
+  label: string;
+  detail?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  modelLabel?: string;
+}
+
+function uploadDocumentBinaryWithProgress(params: {
+  file: File;
+  role: AnnexPackageDocumentRole;
+  onProgress: (loaded: number, total: number, percent: number) => void;
+  signal?: AbortSignal;
+}): Promise<{ uploadId: string; sizeBytes: number; sha256: string }> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/totalia/upload-document', true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(params.file.name));
+    xhr.setRequestHeader(
+      'X-File-Mime',
+      encodeURIComponent(params.file.type || 'application/octet-stream')
+    );
+    xhr.setRequestHeader('X-Doc-Role', encodeURIComponent(params.role));
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Upload aborted', 'AbortError'));
     };
-    reader.onerror = () =>
-      reject(new Error('No fue posible leer el archivo seleccionado desde el navegador.'));
-    reader.readAsDataURL(file);
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        reject(new DOMException('Upload aborted', 'AbortError'));
+        return;
+      }
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      params.signal?.removeEventListener('abort', onAbort);
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : Math.max(1, params.file.size);
+      const loaded = Math.min(total, ev.loaded);
+      const pct = Math.min(99, Math.max(5, Math.round((loaded / total) * 100)));
+      params.onProgress(loaded, total, pct);
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      let parsed: Record<string, any> | null = null;
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        parsed = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && parsed?.uploadId) {
+        params.onProgress(params.file.size, params.file.size, 100);
+        resolve({
+          uploadId: String(parsed.uploadId),
+          sizeBytes: Number(parsed.sizeBytes || params.file.size),
+          sha256: String(parsed.sha256 || ''),
+        });
+      } else {
+        reject(
+          new Error(
+            parsed?.error ||
+              `No se pudo cargar "${params.file.name}" en el servidor (HTTP ${xhr.status}).`
+          )
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new TypeError('Failed to fetch'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new TypeError('Failed to fetch'));
+    };
+
+    xhr.timeout = 90_000;
+    xhr.send(params.file);
   });
+}
+
+async function uploadDocumentWithRetries(params: {
+  file: File;
+  role: AnnexPackageDocumentRole;
+  onProgress: (loaded: number, total: number, percent: number) => void;
+  signal?: AbortSignal;
+}): Promise<{ uploadId: string; sizeBytes: number; sha256: string }> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await uploadDocumentBinaryWithProgress(params);
+    } catch (err) {
+      lastErr = err;
+      const classified = classifyClientFetchError(err);
+      if (classified.isAborted || !classified.isTransientNetwork || attempt >= 3) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, attempt * 600));
+    }
+  }
+  throw lastErr;
 }
 
 function EvidenceBadge({ level }: { level: EvidenceClassificationLevel }) {
@@ -175,24 +306,121 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   onReuseExistingOutput,
   onClose,
   compact = false,
+  persistedState,
+  onPersistedStateChange,
+  externalAnalyzeTrigger,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const complementaryFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [complementaryFile, setComplementaryFile] = useState<File | null>(null);
-  const [userNotes, setUserNotes] = useState<string>('');
+  const inputPackageRef = useRef<HTMLDivElement | null>(null);
+  const notesTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [attachedDocs, setAttachedDocs] = useState<AttachedImportDoc[]>(
+    () => persistedState?.attachedDocs || []
+  );
+  const [userNotes, setUserNotes] = useState<string>(
+    () => persistedState?.userNotes || ''
+  );
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
-  const [analysisProgressLabel, setAnalysisProgressLabel] = useState<string>('');
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgressState>({
+    phase: 'uploading',
+    percent: 0,
+    label: '',
+  });
+  const [analysisElapsedSec, setAnalysisElapsedSec] = useState<number>(0);
+  const [lastAnalyzeModeWasAB, setLastAnalyzeModeWasAB] = useState<boolean>(
+    () => Boolean(persistedState?.lastAnalyzeModeWasAB)
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [interpretation, setInterpretation] =
-    useState<NormativeAnnexInterpretation | null>(null);
+    useState<NormativeAnnexInterpretation | null>(
+      () => persistedState?.interpretation || null
+    );
   const [scenarioAInterpretation, setScenarioAInterpretation] =
-    useState<NormativeAnnexInterpretation | null>(null);
+    useState<NormativeAnnexInterpretation | null>(
+      () => persistedState?.scenarioAInterpretation || null
+    );
   const [scenarioBInterpretation, setScenarioBInterpretation] =
-    useState<NormativeAnnexInterpretation | null>(null);
+    useState<NormativeAnnexInterpretation | null>(
+      () => persistedState?.scenarioBInterpretation || null
+    );
   const [acceptedComparisonProposalIds, setAcceptedComparisonProposalIds] = useState<string[]>([]);
   const [comparisonAppliedBanner, setComparisonAppliedBanner] = useState<string | null>(null);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const attachedDocsRef = useRef<AttachedImportDoc[]>(attachedDocs);
+  const initialHydratedInterpretationRef = useRef<NormativeAnnexInterpretation | null>(
+    persistedState?.interpretation || null
+  );
+  const onPersistedStateChangeRef = useRef(onPersistedStateChange);
+  onPersistedStateChangeRef.current = onPersistedStateChange;
+
+  useEffect(() => {
+    attachedDocsRef.current = attachedDocs;
+  }, [attachedDocs]);
+
+  useEffect(() => {
+    if (!isAnalyzing) {
+      setAnalysisElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setAnalysisElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isAnalyzing]);
+
+  const uploadStats = useMemo(() => {
+    const uploadingDocs = attachedDocs.filter((d) => d.uploadStatus === 'uploading');
+    const readyCount = attachedDocs.filter((d) => d.uploadStatus === 'ready').length;
+    const errorCount = attachedDocs.filter((d) => d.uploadStatus === 'error').length;
+    const overallPercent = computeOverallUploadPercent(
+      attachedDocs.map((d) => ({
+        sizeBytes: d.file.size,
+        loadedBytes: d.loadedBytes,
+        status: d.uploadStatus,
+      }))
+    );
+    return {
+      isUploading: uploadingDocs.length > 0,
+      uploadingCount: uploadingDocs.length,
+      readyCount,
+      errorCount,
+      overallPercent,
+      activeFileName: uploadingDocs[0]?.file.name,
+    };
+  }, [attachedDocs]);
+
+  const packageValidation = useMemo(
+    () =>
+      validateImportPackage({
+        documents: attachedDocs.map((d) => ({
+          fileName: d.file.name,
+          mimeType: d.file.type,
+          sizeBytes: d.file.size,
+          role: d.role,
+        })),
+        writtenContext: userNotes,
+      }),
+    [attachedDocs, userNotes]
+  );
+
+  const primaryOfficialDoc = useMemo(
+    () =>
+      attachedDocs.find(
+        (d) =>
+          d.role === 'Anexo normativo oficial' ||
+          d.role === 'Circular / instructivo'
+      ) || attachedDocs[0] || null,
+    [attachedDocs]
+  );
+
+  const internalAnalysisDoc = useMemo(
+    () =>
+      attachedDocs.find(
+        (d) => d !== primaryOfficialDoc && d.role === 'Análisis regulatorio interno'
+      ) || null,
+    [attachedDocs, primaryOfficialDoc]
+  );
 
   // Scenario selection: A = Incorporación nueva normatividad, B = Actualización existente
   const [scenarioMode, setScenarioMode] = useState<'new' | 'update'>(
@@ -238,16 +466,55 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   const [confirmVersionUpdateFormat, setConfirmVersionUpdateFormat] = useState<boolean>(false);
 
   // Granular selection state (fields, validations, delivery, and Scenario B diffs)
-  const [acceptedFieldIndices, setAcceptedFieldIndices] = useState<number[]>([]);
-  const [acceptedValidationIndices, setAcceptedValidationIndices] = useState<number[]>([]);
+  const [acceptedFieldIndices, setAcceptedFieldIndices] = useState<number[]>(
+    () => persistedState?.acceptedFieldIndices || []
+  );
+  const [acceptedValidationIndices, setAcceptedValidationIndices] = useState<number[]>(
+    () => persistedState?.acceptedValidationIndices || []
+  );
   const [fieldOverrides, setFieldOverrides] = useState<
     Record<number, NormativeFieldOverride>
-  >({});
+  >(() => persistedState?.fieldOverrides || {});
   const [validationOverrides, setValidationOverrides] = useState<
     Record<number, NormativeValidationOverride>
-  >({});
-  const [applyDeliveryRequirements, setApplyDeliveryRequirements] = useState<boolean>(true);
-  const [acceptedDiffIds, setAcceptedDiffIds] = useState<string[]>([]);
+  >(() => persistedState?.validationOverrides || {});
+  const [applyDeliveryRequirements, setApplyDeliveryRequirements] = useState<boolean>(
+    () => persistedState?.applyDeliveryRequirements ?? true
+  );
+  const [acceptedDiffIds, setAcceptedDiffIds] = useState<string[]>(
+    () => persistedState?.acceptedDiffIds || []
+  );
+
+  // Persist package + interpretation state upward so wizard navigation never loses loaded inputs
+  useEffect(() => {
+    onPersistedStateChangeRef.current?.({
+      attachedDocs,
+      userNotes,
+      interpretation,
+      scenarioAInterpretation,
+      scenarioBInterpretation,
+      lastAnalyzeModeWasAB,
+      acceptedFieldIndices,
+      acceptedValidationIndices,
+      fieldOverrides,
+      validationOverrides,
+      applyDeliveryRequirements,
+      acceptedDiffIds,
+    });
+  }, [
+    attachedDocs,
+    userNotes,
+    interpretation,
+    scenarioAInterpretation,
+    scenarioBInterpretation,
+    lastAnalyzeModeWasAB,
+    acceptedFieldIndices,
+    acceptedValidationIndices,
+    fieldOverrides,
+    validationOverrides,
+    applyDeliveryRequirements,
+    acceptedDiffIds,
+  ]);
 
   const supportsScenarioB =
     configuredOutputs.length > 0 && Boolean(onConfirmScenarioBUpdateRevision);
@@ -289,13 +556,31 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     setMetaOutputCode(cfg.outputCode || '');
     setMetaFileNamePattern(cfg.fileNamePattern || '');
 
-    setAcceptedFieldIndices(interpretation.suggestedFields.map((_, idx) => idx));
-    setAcceptedValidationIndices(
-      interpretation.suggestedValidations.map((_, idx) => idx)
-    );
-    setFieldOverrides({});
-    setValidationOverrides({});
-    setApplyDeliveryRequirements(Boolean(interpretation.deliveryRequirements));
+    const isRestoredSameInterpretation =
+      initialHydratedInterpretationRef.current !== null &&
+      initialHydratedInterpretationRef.current === interpretation;
+    if (isRestoredSameInterpretation) {
+      initialHydratedInterpretationRef.current = null;
+      if (acceptedFieldIndices.length === 0 && interpretation.suggestedFields.length > 0) {
+        setAcceptedFieldIndices(interpretation.suggestedFields.map((_, idx) => idx));
+      }
+      if (
+        acceptedValidationIndices.length === 0 &&
+        interpretation.suggestedValidations.length > 0
+      ) {
+        setAcceptedValidationIndices(
+          interpretation.suggestedValidations.map((_, idx) => idx)
+        );
+      }
+    } else {
+      setAcceptedFieldIndices(interpretation.suggestedFields.map((_, idx) => idx));
+      setAcceptedValidationIndices(
+        interpretation.suggestedValidations.map((_, idx) => idx)
+      );
+      setFieldOverrides({});
+      setValidationOverrides({});
+      setApplyDeliveryRequirements(Boolean(interpretation.deliveryRequirements));
+    }
 
     // Auto-detect matches in catalog & existing outputs
     const matchedFmts = matchCatalogFormatsForInterpretation(
@@ -563,36 +848,198 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     });
   }, [scenarioAInterpretation, scenarioBInterpretation, normativeSourceDoc]);
 
-  const handleSelectFile = (file: File | null | undefined) => {
-    if (!file) return;
-    setErrorMsg(null);
-    const check = validateAnnexUploadFile(file.name, file.type, file.size);
-    if (!check.ok) {
-      setErrorMsg(check.error || 'Archivo no admitido.');
-      setSelectedFile(null);
-      return;
+  const startDocumentUpload = async (
+    docId: string,
+    file: File,
+    role: AnnexPackageDocumentRole
+  ): Promise<string | null> => {
+    uploadControllersRef.current.get(docId)?.abort();
+    const controller = new AbortController();
+    uploadControllersRef.current.set(docId, controller);
+
+    setAttachedDocs((prev) =>
+      prev.map((d) =>
+        d.id === docId
+          ? {
+              ...d,
+              uploadStatus: 'uploading',
+              uploadProgress: 5,
+              loadedBytes: 0,
+              uploadError: undefined,
+            }
+          : d
+      )
+    );
+
+    try {
+      const uploaded = await uploadDocumentWithRetries({
+        file,
+        role,
+        signal: controller.signal,
+        onProgress: (loaded, _total, percent) => {
+          setAttachedDocs((prev) =>
+            prev.map((d) =>
+              d.id === docId
+                ? {
+                    ...d,
+                    uploadProgress: Math.max(d.uploadProgress, percent),
+                    loadedBytes: loaded,
+                  }
+                : d
+            )
+          );
+        },
+      });
+
+      setAttachedDocs((prev) =>
+        prev.map((d) =>
+          d.id === docId
+            ? {
+                ...d,
+                uploadStatus: 'ready',
+                uploadProgress: 100,
+                loadedBytes: d.file.size,
+                uploadId: uploaded.uploadId,
+                uploadError: undefined,
+              }
+            : d
+        )
+      );
+      return uploaded.uploadId;
+    } catch (err) {
+      const classified = classifyClientFetchError(err);
+      if (classified.isAborted) return null;
+      setAttachedDocs((prev) =>
+        prev.map((d) =>
+          d.id === docId
+            ? {
+                ...d,
+                uploadStatus: 'error',
+                uploadError: classified.friendlyMessage,
+              }
+            : d
+        )
+      );
+      return null;
+    } finally {
+      if (uploadControllersRef.current.get(docId) === controller) {
+        uploadControllersRef.current.delete(docId);
+      }
     }
-    setSelectedFile(file);
-    setInterpretation(null);
-    setScenarioAInterpretation(null);
+  };
+
+  const handleAddFiles = (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList) return;
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    setErrorMsg(null);
+    const rejectedMessages: string[] = [];
+    const newlyAccepted: AttachedImportDoc[] = [];
+
+    const existing = attachedDocsRef.current;
+    let currentCount = existing.length;
+    let hasOfficial = existing.some(
+      (d) =>
+        d.role === 'Anexo normativo oficial' ||
+        d.role === 'Circular / instructivo'
+    );
+
+    for (const file of incoming) {
+      if (currentCount >= MAX_PACKAGE_DOCUMENTS) {
+        rejectedMessages.push(
+          `Se alcanzó el máximo de ${MAX_PACKAGE_DOCUMENTS} documentos por análisis.`
+        );
+        break;
+      }
+      const duplicate = [...existing, ...newlyAccepted].some(
+        (item) => item.file.name === file.name && item.file.size === file.size
+      );
+      if (duplicate) continue;
+
+      const check = validateAnnexUploadFile(file.name, file.type, file.size);
+      if (!check.ok) {
+        rejectedMessages.push(`"${file.name}": ${check.error || 'Archivo no admitido.'}`);
+        continue;
+      }
+      const inferredRole = inferDocumentRoleFromFileName(file.name, hasOfficial);
+      if (
+        inferredRole === 'Anexo normativo oficial' ||
+        inferredRole === 'Circular / instructivo'
+      ) {
+        hasOfficial = true;
+      }
+      currentCount += 1;
+      newlyAccepted.push({
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        role: inferredRole,
+        uploadStatus: 'uploading',
+        uploadProgress: 5,
+        loadedBytes: 0,
+      });
+    }
+
+    if (newlyAccepted.length > 0) {
+      setAttachedDocs((prev) => [...prev, ...newlyAccepted]);
+      for (const doc of newlyAccepted) {
+        void startDocumentUpload(doc.id, doc.file, doc.role);
+      }
+    }
+
+    if (rejectedMessages.length > 0) {
+      setErrorMsg(rejectedMessages.join(' '));
+    }
+    setComparisonAppliedBanner(null);
+  };
+
+  const handleUpdateDocRole = (docId: string, role: AnnexPackageDocumentRole) => {
+    setAttachedDocs((prev) =>
+      prev.map((doc) => (doc.id === docId ? { ...doc, role } : doc))
+    );
+  };
+
+  const handleRemoveDoc = (docId: string) => {
+    uploadControllersRef.current.get(docId)?.abort();
+    uploadControllersRef.current.delete(docId);
+    const target = attachedDocsRef.current.find((d) => d.id === docId);
+    if (target?.uploadId) {
+      void fetch(`/api/totalia/upload-document/${encodeURIComponent(target.uploadId)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
+    setAttachedDocs((prev) => prev.filter((doc) => doc.id !== docId));
     setScenarioBInterpretation(null);
     setAcceptedComparisonProposalIds([]);
     setComparisonAppliedBanner(null);
   };
 
-  const handleSelectComplementaryFile = (file: File | null | undefined) => {
-    if (!file) return;
-    setErrorMsg(null);
-    const check = validateAnnexUploadFile(file.name, file.type, file.size);
-    if (!check.ok) {
-      setErrorMsg(check.error || 'Archivo de análisis interno no admitido.');
-      setComplementaryFile(null);
-      return;
+  const handleClearPackage = () => {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      ctrl.abort();
     }
-    setComplementaryFile(file);
+    uploadControllersRef.current.clear();
+    for (const doc of attachedDocsRef.current) {
+      if (doc.uploadId) {
+        void fetch(`/api/totalia/upload-document/${encodeURIComponent(doc.uploadId)}`, {
+          method: 'DELETE',
+        }).catch(() => {});
+      }
+    }
+    setAttachedDocs([]);
+    setInterpretation(null);
+    setScenarioAInterpretation(null);
     setScenarioBInterpretation(null);
     setAcceptedComparisonProposalIds([]);
     setComparisonAppliedBanner(null);
+    setErrorMsg(null);
+  };
+
+  const handleFocusPackageInputs = () => {
+    inputPackageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setTimeout(() => {
+      notesTextareaRef.current?.focus();
+    }, 250);
   };
 
   const handleToggleComparisonProposal = (proposalId: string) => {
@@ -625,6 +1072,9 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      for (const ctrl of uploadControllersRef.current.values()) {
+        ctrl.abort();
+      }
     };
   }, []);
 
@@ -635,122 +1085,343 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     }
   };
 
-  const callInterpretEndpoint = async (
-    bodyPayload: Record<string, unknown>,
-    signal: AbortSignal
-  ): Promise<NormativeAnnexInterpretation> => {
-    const response = await fetch('/api/totalia/interpret-annex', {
+  const ensureDocumentsUploaded = async (
+    docsToEnsure: AttachedImportDoc[],
+    signal: AbortSignal,
+    forceReupload = false
+  ): Promise<Array<{ uploadId: string; role: AnnexPackageDocumentRole }>> => {
+    const resolved: Array<{ uploadId: string; role: AnnexPackageDocumentRole }> = [];
+
+    for (let i = 0; i < docsToEnsure.length; i++) {
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const doc = docsToEnsure[i];
+      const latest = attachedDocsRef.current.find((d) => d.id === doc.id) || doc;
+
+      if (!forceReupload && latest.uploadStatus === 'ready' && latest.uploadId) {
+        resolved.push({ uploadId: latest.uploadId, role: latest.role });
+        continue;
+      }
+
+      setAnalysisProgress((prev) => ({
+        phase: 'uploading',
+        percent: computeMonotonicProgress(
+          prev.percent,
+          Math.round(5 + ((i + 0.5) / Math.max(1, docsToEnsure.length)) * 10)
+        ),
+        label: `Transfiriendo "${latest.file.name}" (${i + 1}/${docsToEnsure.length})...`,
+        detail: 'Subiendo archivo al servidor de análisis antes de interpretar.',
+      }));
+
+      const uploadedId = await startDocumentUpload(latest.id, latest.file, latest.role);
+      if (!uploadedId) {
+        throw new Error(
+          `No fue posible subir "${latest.file.name}" al servidor. Verifique el archivo e intente nuevamente.`
+        );
+      }
+      resolved.push({ uploadId: uploadedId, role: latest.role });
+    }
+
+    return resolved;
+  };
+
+  const callInterpretStreamOnce = async (params: {
+    bodyPayload: Record<string, unknown>;
+    signal: AbortSignal;
+    onEvent: (event: TotaliaStreamEvent) => void;
+  }): Promise<NormativeAnnexInterpretation> => {
+    const response = await fetch('/api/totalia/interpret-annex-stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify(bodyPayload),
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/x-ndjson, application/json',
+      },
+      signal: params.signal,
+      body: JSON.stringify(params.bodyPayload),
     });
 
-    let data: Record<string, any> | null = null;
-    try {
-      data = await response.json();
-    } catch {
-      data = null;
-    }
+    const contentType = response.headers.get('content-type') || '';
 
     if (!response.ok) {
-      const retryHint =
-        data?.retryable && data?.retryAfterSeconds
-          ? ` Puede reintentar en aproximadamente ${data.retryAfterSeconds} s.`
-          : '';
-      const attemptsHint =
-        typeof data?.attempts === 'number' && data.attempts > 1
-          ? ` (${data.attempts} intentos realizados)`
-          : '';
-      throw new Error(
-        `${
-          data?.error ||
-          'TOTALiA® no pudo interpretar el anexo normativo en este momento.'
-        }${attemptsHint}${retryHint}`
-      );
+      let data: Record<string, any> | null = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      const err = new Error(
+        data?.error ||
+          `No se pudo iniciar la interpretación en TOTALiA® (HTTP ${response.status}).`
+      ) as Error & { code?: string; retryable?: boolean; statusCode?: number };
+      err.code = data?.code;
+      err.retryable =
+        Boolean(data?.retryable) ||
+        response.status === 502 ||
+        response.status === 503 ||
+        response.status === 504;
+      err.statusCode = response.status;
+      throw err;
     }
 
-    return data as NormativeAnnexInterpretation;
+    // Handle plain JSON response if proxy/server returned application/json
+    if (contentType.includes('application/json') && !contentType.includes('ndjson')) {
+      const data = await response.json();
+      return data as NormativeAnnexInterpretation;
+    }
+
+    if (!response.body) {
+      throw new TypeError('Stream connection closed before receiving data');
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let carry = '';
+    let finalResult: NormativeAnnexInterpretation | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      const parsed = parseNdjsonChunk(carry, chunk);
+      carry = parsed.remainder;
+
+      for (const ev of parsed.events) {
+        params.onEvent(ev);
+        if (ev.type === 'result') {
+          finalResult = ev.data;
+        } else if (ev.type === 'error') {
+          const retryHint =
+            ev.retryable && ev.retryAfterSeconds
+              ? ` Puede reintentar en aproximadamente ${ev.retryAfterSeconds} s.`
+              : '';
+          const err = new Error(`${ev.error}${retryHint}`) as Error & {
+            code?: string;
+            retryable?: boolean;
+            statusCode?: number;
+          };
+          err.code = ev.code;
+          err.retryable = ev.retryable;
+          err.statusCode = ev.statusCode;
+          throw err;
+        }
+      }
+    }
+
+    if (carry.trim()) {
+      const tail = parseNdjsonChunk(carry, '\n');
+      for (const ev of tail.events) {
+        params.onEvent(ev);
+        if (ev.type === 'result') {
+          finalResult = ev.data;
+        } else if (ev.type === 'error') {
+          const err = new Error(ev.error) as Error & {
+            code?: string;
+            retryable?: boolean;
+            statusCode?: number;
+          };
+          err.code = ev.code;
+          err.retryable = ev.retryable;
+          err.statusCode = ev.statusCode;
+          throw err;
+        }
+      }
+    }
+
+    if (!finalResult) {
+      throw new TypeError('Stream connection interrupted before final result');
+    }
+
+    return finalResult;
+  };
+
+  const callInterpretWithResilience = async (params: {
+    docsToUse: AttachedImportDoc[];
+    userNotes?: string;
+    signal: AbortSignal;
+    percentRange?: [number, number];
+    stagePrefix?: string;
+  }): Promise<NormativeAnnexInterpretation> => {
+    const [rangeMin, rangeMax] = params.percentRange || [0, 100];
+    const scalePercent = (rawPct: number) =>
+      Math.round(rangeMin + (Math.max(0, Math.min(100, rawPct)) / 100) * (rangeMax - rangeMin));
+
+    let forceReupload = false;
+
+    for (let clientAttempt = 1; clientAttempt <= 3; clientAttempt++) {
+      const documentRefs =
+        params.docsToUse.length > 0
+          ? await ensureDocumentsUploaded(params.docsToUse, params.signal, forceReupload)
+          : undefined;
+      forceReupload = false;
+
+      try {
+        return await callInterpretStreamOnce({
+          bodyPayload: {
+            documentRefs,
+            userNotes: params.userNotes,
+          },
+          signal: params.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'progress') {
+              setAnalysisProgress((prev) => ({
+                phase: ev.phase,
+                percent: computeMonotonicProgress(prev.percent, scalePercent(ev.percent)),
+                label: params.stagePrefix
+                  ? `${params.stagePrefix}: ${ev.label}`
+                  : ev.label,
+                detail: ev.detail,
+                attempt: ev.attempt,
+                maxAttempts: ev.maxAttempts,
+                modelLabel: ev.modelLabel,
+              }));
+            } else if (ev.type === 'heartbeat') {
+              setAnalysisProgress((prev) => ({
+                ...prev,
+                percent:
+                  typeof ev.percent === 'number'
+                    ? computeMonotonicProgress(prev.percent, scalePercent(ev.percent))
+                    : prev.percent,
+                detail: ev.detail || prev.detail,
+              }));
+            }
+          },
+        });
+      } catch (err) {
+        const classified = classifyClientFetchError(err);
+        if (classified.isAborted) throw err;
+
+        const typedErr = err as Error & {
+          code?: string;
+          retryable?: boolean;
+          statusCode?: number;
+        };
+
+        if (typedErr.code === 'UPLOAD_EXPIRED' && clientAttempt < 3) {
+          forceReupload = true;
+          setAnalysisProgress((prev) => ({
+            ...prev,
+            phase: 'uploading',
+            label: 'Actualizando sesión de archivos en el servidor...',
+            detail: 'Recargando documentos automáticamente sin perder su avance.',
+          }));
+          continue;
+        }
+
+        const shouldClientRetry =
+          clientAttempt < 3 &&
+          (classified.isTransientNetwork ||
+            typedErr.statusCode === 502 ||
+            typedErr.statusCode === 503 ||
+            typedErr.statusCode === 504);
+
+        if (shouldClientRetry) {
+          setAnalysisProgress((prev) => ({
+            ...prev,
+            phase: 'retrying',
+            percent: computeMonotonicProgress(prev.percent, scalePercent(52)),
+            label: `Reconectando con TOTALiA® (reintento de conexión ${clientAttempt + 1}/3)...`,
+            detail:
+              'Se detectó una interrupción temporal de red o alta demanda. Reanudando análisis automáticamente.',
+          }));
+          await new Promise((r) => setTimeout(r, clientAttempt * 1200));
+          continue;
+        }
+
+        if (classified.isTransientNetwork) {
+          throw new Error(classified.friendlyMessage);
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(
+      'No fue posible completar el análisis con TOTALiA® tras los reintentos de conexión. Intente nuevamente.'
+    );
   };
 
   const handleAnalyzeWithTotalia = async (runScenarioABComparison = false) => {
-    if (!selectedFile) {
-      setErrorMsg('Seleccione un anexo normativo oficial antes de iniciar la interpretación.');
+    if (!packageValidation.ok) {
+      setErrorMsg(
+        packageValidation.errors[0] ||
+          'Adjunte al menos un documento o ingrese especificaciones escritas antes de analizar.'
+      );
       return;
     }
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    setLastAnalyzeModeWasAB(runScenarioABComparison);
     setIsAnalyzing(true);
     setErrorMsg(null);
     setComparisonAppliedBanner(null);
+    setAnalysisProgress({
+      phase: 'uploading',
+      percent: 8,
+      label:
+        attachedDocs.length > 0
+          ? `Preparando ${attachedDocs.length} documento(s)${
+              userNotes.trim() ? ' y datos escritos' : ''
+            } para TOTALiA®...`
+          : 'Enviando especificaciones escritas a TOTALiA®...',
+      detail: 'Estableciendo canal de análisis con actualización de progreso en tiempo real.',
+    });
+
     try {
-      setAnalysisProgressLabel('Interpretando Escenario A (anexo normativo oficial)...');
-      const base64Data = await readFileAsBase64(selectedFile);
-      if (controller.signal.aborted) return;
+      const cleanNotes = userNotes.trim() || undefined;
 
-      const scenarioAData = await callInterpretEndpoint(
-        {
-          fileName: selectedFile.name,
-          mimeType: selectedFile.type,
-          base64Data,
-          userNotes: userNotes.trim() || undefined,
-        },
-        controller.signal
-      );
+      if (
+        runScenarioABComparison &&
+        primaryOfficialDoc &&
+        internalAnalysisDoc
+      ) {
+        const scenarioAData = await callInterpretWithResilience({
+          docsToUse: [primaryOfficialDoc],
+          userNotes: cleanNotes,
+          signal: controller.signal,
+          percentRange: [5, 52],
+          stagePrefix: 'Escenario A (anexo oficial)',
+        });
 
-      if (controller.signal.aborted) return;
-      setScenarioAInterpretation(scenarioAData);
-      setInterpretation(scenarioAData);
-
-      if (runScenarioABComparison && complementaryFile) {
-        setAnalysisProgressLabel(
-          'Interpretando Escenario B (anexo oficial + análisis regulatorio interno)...'
-        );
-        const compBase64 = await readFileAsBase64(complementaryFile);
         if (controller.signal.aborted) return;
+        setScenarioAInterpretation(scenarioAData);
+        setInterpretation(scenarioAData);
 
-        const scenarioBData = await callInterpretEndpoint(
-          {
-            fileName: selectedFile.name,
-            mimeType: selectedFile.type,
-            base64Data,
-            userNotes: userNotes.trim() || undefined,
-            complementaryDocument: {
-              fileName: complementaryFile.name,
-              mimeType: complementaryFile.type,
-              base64Data: compBase64,
-              role: 'Análisis regulatorio interno',
-            },
-          },
-          controller.signal
-        );
+        const scenarioBData = await callInterpretWithResilience({
+          docsToUse: [primaryOfficialDoc, internalAnalysisDoc],
+          userNotes: cleanNotes,
+          signal: controller.signal,
+          percentRange: [52, 100],
+          stagePrefix: 'Escenario B (oficial + análisis interno)',
+        });
 
         if (controller.signal.aborted) return;
         setScenarioBInterpretation(scenarioBData);
         setAcceptedComparisonProposalIds([]);
         setActiveTab('comparison_ab');
       } else {
+        const resultData = await callInterpretWithResilience({
+          docsToUse: attachedDocsRef.current,
+          userNotes: cleanNotes,
+          signal: controller.signal,
+          percentRange: [8, 100],
+        });
+
+        if (controller.signal.aborted) return;
+        setScenarioAInterpretation(resultData);
+        setInterpretation(resultData);
         setScenarioBInterpretation(null);
         setAcceptedComparisonProposalIds([]);
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setErrorMsg('Interpretación cancelada por el usuario.');
-      } else {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Error inesperado al interpretar el anexo normativo.'
-        );
-      }
+      const classified = classifyClientFetchError(err);
+      setErrorMsg(classified.friendlyMessage);
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
       setIsAnalyzing(false);
-      setAnalysisProgressLabel('');
     }
   };
 
@@ -968,15 +1639,37 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
     return <FileText className="w-4 h-4 text-[#1E4E8C] shrink-0" />;
   };
 
+  const lastExternalTriggerRef = useRef<number>(externalAnalyzeTrigger || 0);
+  useEffect(() => {
+    if (
+      typeof externalAnalyzeTrigger === 'number' &&
+      externalAnalyzeTrigger > 0 &&
+      externalAnalyzeTrigger !== lastExternalTriggerRef.current
+    ) {
+      lastExternalTriggerRef.current = externalAnalyzeTrigger;
+      if (!isAnalyzing && !uploadStats.isUploading && packageValidation.ok) {
+        void handleAnalyzeWithTotalia(false);
+      }
+    }
+  }, [externalAnalyzeTrigger]);
+
   const delivery = interpretation?.deliveryRequirements;
 
   return (
-    <div className="tr-animate-enter border border-slate-200/90 rounded-xl bg-white overflow-hidden shadow-md">
+    <div className="tr-animate-enter border border-slate-200/90 rounded-xl bg-white overflow-hidden shadow-sm">
       {/* Header with exact Application Logo for TOTALiA® */}
-      <div className="px-5 py-3.5 bg-gradient-to-r from-[#0F1F38] via-[#13294B] to-[#173562] text-white flex items-center justify-between gap-3 border-b border-slate-800/80">
+      <div className="px-5 py-3 bg-[#0F1F38] text-white flex items-center justify-between gap-3 border-b border-slate-800/80">
         <TotaliaBrandLockup
-          title="Importación e interpretación de anexo normativo con TOTALiA®"
-          subtitle="Incorporación de nuevas normatividades (Escenario A) y actualización comparada de existentes (Escenario B)"
+          title={
+            compact
+              ? 'Interpretación normativa con TOTALiA®'
+              : 'Importación e interpretación de anexo normativo con TOTALiA®'
+          }
+          subtitle={
+            compact
+              ? 'Cargue los documentos del ente de control o especificaciones escritas para conciliar formato y estructura'
+              : 'Incorporación de nuevas normatividades (Escenario A) y actualización comparada de existentes (Escenario B)'
+          }
           darkBg
           logoClassName="w-7 h-7 object-contain"
         />
@@ -996,8 +1689,11 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
         <div className="h-1.5 w-full tr-shimmer-bar" aria-hidden="true" />
       )}
 
-      <div className={compact ? 'p-4 space-y-4 text-xs' : 'p-5 space-y-4 text-xs'}>
-        {/* Upload Dropzone */}
+      <div
+        ref={inputPackageRef}
+        className={compact ? 'p-4 space-y-4 text-xs' : 'p-5 space-y-4 text-xs'}
+      >
+        {/* Multi-Document Package Dropzone */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -1007,149 +1703,246 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
           onDrop={(e) => {
             e.preventDefault();
             setIsDragging(false);
-            handleSelectFile(e.dataTransfer.files?.[0]);
+            handleAddFiles(e.dataTransfer.files);
           }}
-          className={`border-2 border-dashed rounded-xl p-5 text-center transition-all duration-200 ${
+          className={`border-2 border-dashed rounded-xl p-4 sm:p-5 text-center transition-all duration-200 ${
             isDragging
-              ? 'border-[#1E4E8C] bg-blue-50/80 scale-[1.005] shadow-sm'
+              ? 'border-[#1E4E8C] bg-blue-50/80 shadow-sm'
               : 'border-slate-300 bg-gradient-to-b from-slate-50/50 to-slate-100/50 hover:border-[#1E4E8C]/60 hover:bg-blue-50/20'
           }`}
         >
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept={ACCEPTED_ANNEX_INPUT_ATTR}
-            aria-label="Seleccionar archivo de anexo normativo"
-            onChange={(e) => handleSelectFile(e.target.files?.[0])}
+            aria-label="Seleccionar documentos para análisis con TOTALiA"
+            onChange={(e) => {
+              handleAddFiles(e.target.files);
+              e.target.value = '';
+            }}
             className="hidden"
           />
 
-          <div className="flex flex-col items-center gap-2.5">
-            <div className="w-11 h-11 rounded-xl bg-white border border-slate-200 shadow-xs flex items-center justify-center text-[#1E4E8C] transition-transform duration-200 hover:scale-105">
+          <div className="flex flex-col items-center gap-2">
+            <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 shadow-2xs flex items-center justify-center text-[#1E4E8C]">
               <Upload className="w-5 h-5" />
             </div>
             <div>
               <p className="font-bold text-slate-900 text-xs sm:text-[13px]">
-                Documento 1 · Anexo normativo oficial, circular técnica o plantilla (Escenario A)
+                Paquete de documentos para TOTALiA® (hasta {MAX_PACKAGE_DOCUMENTS} archivos)
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                Fuente normativa primaria · Formatos: PDF (.pdf), Word (.docx, .doc), Excel (.xlsx, .xls) e imágenes (.png, .jpg, .webp) · Máx. 15 MB
+              <p className="text-[11px] text-slate-600 mt-0.5 max-w-2xl mx-auto">
+                Cargue uno o varios documentos complementarios: <strong>anexo normativo oficial</strong>, <strong>documento técnico / diccionario de campos</strong>, <strong>análisis de regulación interno</strong>, <strong>circular</strong> o <strong>archivo de ejemplo</strong>.
+              </p>
+              <p className="text-[10px] text-slate-500 mt-1">
+                Formatos admitidos: PDF, Word (.docx/.doc), Excel (.xlsx/.xls), texto técnico (.csv, .txt, .xml, .xsd, .json, .md) e imágenes (.png, .jpg, .webp) · Máx. 15 MB por archivo
               </p>
             </div>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="mt-1 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] text-slate-800 hover:text-[#1E4E8C] font-semibold shadow-2xs transition-all duration-150 active:scale-[0.98] cursor-pointer"
+              disabled={attachedDocs.length >= MAX_PACKAGE_DOCUMENTS}
+              className="mt-1 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] disabled:opacity-50 text-slate-800 hover:text-[#1E4E8C] font-semibold shadow-2xs transition-all cursor-pointer inline-flex items-center gap-1.5"
             >
-              Seleccionar anexo oficial
-            </button>
-          </div>
-        </div>
-
-        {/* Optional Document 2: Complementary Internal Regulatory Analysis (Scenario B) */}
-        <div className="rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-          <input
-            ref={complementaryFileInputRef}
-            type="file"
-            accept={ACCEPTED_ANNEX_INPUT_ATTR}
-            aria-label="Seleccionar análisis regulatorio interno complementario"
-            onChange={(e) => handleSelectComplementaryFile(e.target.files?.[0])}
-            className="hidden"
-          />
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-1.5 font-semibold text-slate-900 text-[11px]">
-              <FilePlus2 className="w-3.5 h-3.5 text-[#1E4E8C] shrink-0" />
+              <FilePlus2 className="w-3.5 h-3.5" />
               <span>
-                Documento 2 · Análisis regulatorio interno complementario (Escenario B — opcional)
+                {attachedDocs.length === 0
+                  ? 'Seleccionar documentos'
+                  : `Agregar más documentos (${attachedDocs.length}/${MAX_PACKAGE_DOCUMENTS})`}
               </span>
-            </div>
-            {complementaryFile ? (
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
-                {renderFileKindIcon(complementaryFile.name)}
-                <span className="font-semibold truncate">{complementaryFile.name}</span>
-                <span className="font-mono text-slate-500 tabular-nums">
-                  ({Math.max(1, Math.round(complementaryFile.size / 1024))} KB)
-                </span>
-                <span className="text-[10px] text-[#1E4E8C] font-medium">
-                  · Rol: Análisis complementario (no reemplaza al anexo oficial)
-                </span>
-              </div>
-            ) : (
-              <p className="text-[10px] text-slate-600">
-                Opcional (ej. análisis interno compartido por Mary). Si no se carga, la evaluación comparada Escenario B permanece pendiente y se interpreta únicamente el anexo oficial.
-              </p>
-            )}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {complementaryFile && (
-              <button
-                type="button"
-                onClick={() => {
-                  setComplementaryFile(null);
-                  setScenarioBInterpretation(null);
-                  setAcceptedComparisonProposalIds([]);
-                }}
-                className="text-[11px] text-slate-500 hover:text-rose-700 font-semibold cursor-pointer"
-              >
-                Quitar
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => complementaryFileInputRef.current?.click()}
-              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] text-slate-700 hover:text-[#1E4E8C] text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
-            >
-              {complementaryFile ? 'Cambiar análisis interno' : 'Adjuntar análisis interno'}
             </button>
           </div>
         </div>
 
-        {/* Selected File Bar & Notes */}
-        {selectedFile && (
-          <div className="tr-animate-enter space-y-3 bg-slate-50/70 p-3.5 rounded-xl border border-slate-200/90">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-white shadow-2xs">
-              <div className="flex items-center gap-2 min-w-0">
-                {renderFileKindIcon(selectedFile.name)}
-                <span className="font-semibold text-slate-900 truncate">
-                  {selectedFile.name}
+        {/* Upload Progress Bar + Attached Documents List with Per-File Upload Status & Role Selector */}
+        {attachedDocs.length > 0 && (
+          <div className="space-y-2.5">
+            <TotaliaUploadProgressBar
+              overallPercent={uploadStats.overallPercent}
+              uploadingCount={uploadStats.uploadingCount}
+              readyCount={uploadStats.readyCount}
+              totalCount={attachedDocs.length}
+              activeFileName={uploadStats.activeFileName}
+            />
+
+            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+              <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-slate-800">
+                  Documentos cargados ({attachedDocs.length}/{MAX_PACKAGE_DOCUMENTS}) ·{' '}
+                  <span className="font-mono font-normal text-slate-500 tabular-nums">
+                    {packageValidation.totalBytes >= 1024 * 1024
+                      ? `${(packageValidation.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.max(1, Math.round(packageValidation.totalBytes / 1024))} KB`}{' '}
+                    total
+                  </span>
                 </span>
-                <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
-                  ({Math.max(1, Math.round(selectedFile.size / 1024))} KB)
-                </span>
+                <button
+                  type="button"
+                  onClick={handleClearPackage}
+                  disabled={isAnalyzing}
+                  className="text-slate-500 hover:text-rose-700 disabled:opacity-50 font-semibold cursor-pointer"
+                >
+                  Quitar todos
+                </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedFile(null);
-                  setInterpretation(null);
-                  setScenarioAInterpretation(null);
-                  setScenarioBInterpretation(null);
-                  setAcceptedComparisonProposalIds([]);
-                  setComparisonAppliedBanner(null);
-                  setErrorMsg(null);
-                }}
-                className="text-[11px] text-slate-500 hover:text-rose-700 font-semibold transition-colors cursor-pointer"
-              >
-                Quitar archivo
-              </button>
-            </div>
+              <div className="divide-y divide-slate-200 max-h-72 overflow-y-auto">
+                {attachedDocs.map((doc) => (
+                  <div
+                    key={doc.id}
+                    className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[11px]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {renderFileKindIcon(doc.file.name)}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-semibold text-slate-900 truncate">
+                            {doc.file.name}
+                          </span>
+                          {doc.uploadStatus === 'ready' && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 shrink-0">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Listo
+                            </span>
+                          )}
+                          {doc.uploadStatus === 'uploading' && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-[#1E4E8C] tabular-nums shrink-0">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              {doc.uploadProgress}%
+                            </span>
+                          )}
+                          {doc.uploadStatus === 'error' && (
+                            <button
+                              type="button"
+                              onClick={() => void startDocumentUpload(doc.id, doc.file, doc.role)}
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 hover:underline shrink-0 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              Reintentar carga
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 mt-0.5">
+                          <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+                            {Math.max(1, Math.round(doc.file.size / 1024))} KB
+                          </span>
+                          {doc.uploadStatus === 'uploading' && (
+                            <div className="w-28 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                              <div
+                                className="h-full bg-[#1E4E8C] rounded-full transition-all duration-200"
+                                style={{ width: `${Math.max(8, doc.uploadProgress)}%` }}
+                              />
+                            </div>
+                          )}
+                          {doc.uploadStatus === 'error' && doc.uploadError && (
+                            <span className="text-[10px] text-rose-700 truncate">
+                              {doc.uploadError}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
 
-            <div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <label className="sr-only" htmlFor={`doc-role-${doc.id}`}>
+                        Tipo de insumo para {doc.file.name}
+                      </label>
+                      <select
+                        id={`doc-role-${doc.id}`}
+                        aria-label={`Rol del documento ${doc.file.name}`}
+                        value={doc.role}
+                        disabled={isAnalyzing}
+                        onChange={(e) =>
+                          handleUpdateDocRole(
+                            doc.id,
+                            e.target.value as AnnexPackageDocumentRole
+                          )
+                        }
+                        className="border border-slate-300 rounded-md px-2 py-1 bg-white text-slate-800 text-[11px] font-medium focus:outline-none focus:border-[#1E4E8C] disabled:opacity-60"
+                      >
+                        {ANNEX_PACKAGE_DOCUMENT_ROLES.map((roleOption) => (
+                          <option key={roleOption} value={roleOption}>
+                            {roleOption}
+                          </option>
+                        ))}
+                      </select>
+
+                      <button
+                        type="button"
+                        aria-label={`Quitar documento ${doc.file.name}`}
+                        disabled={isAnalyzing}
+                        onClick={() => handleRemoveDoc(doc.id)}
+                        className="px-2 py-1 rounded text-slate-500 hover:text-rose-700 hover:bg-rose-50 disabled:opacity-50 font-semibold transition-colors cursor-pointer"
+                      >
+                        Quitar
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Always-Visible Written Specifications & Clarifications */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
               <label
                 htmlFor="annex-user-notes"
-                className="block text-[11px] font-semibold text-slate-700 mb-1"
+                className="text-[11px] font-semibold text-slate-800"
               >
-                Contexto adicional para TOTALiA® (opcional)
+                Datos escritos, contexto regulatorio y aclaraciones técnicas{' '}
+                <span className="font-normal text-slate-500">
+                  ({attachedDocs.length > 0 ? 'opcional, recomendado para mayor precisión' : `o escriba al menos ${MIN_WRITTEN_ONLY_CHARS} caracteres si no adjunta archivos`})
+                </span>
               </label>
-              <input
-                id="annex-user-notes"
-                type="text"
-                value={userNotes}
-                onChange={(e) => setUserNotes(e.target.value)}
-                placeholder="Ej. Tomar únicamente la hoja 'Estructura Detalle', o indicar si es actualización de un formato vigente..."
-                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C] focus:ring-2 focus:ring-[#1E4E8C]/15 transition-all"
-              />
+              {userNotes.trim().length > 0 && (
+                <span className="text-[10px] font-mono text-slate-500">
+                  {userNotes.trim().length} caracteres
+                </span>
+              )}
+            </div>
+            <textarea
+              ref={notesTextareaRef}
+              id="annex-user-notes"
+              rows={3}
+              value={userNotes}
+              onChange={(e) => setUserNotes(e.target.value)}
+              placeholder="Ej. Reporte mensual para SFC Colombia (Formato 240). Usar separador punto y coma (;), codificación UTF-8 con encabezado. Tomar la hoja 'Estructura Detalle' del Excel y las validaciones del análisis regulatorio adjunto. Si no cuenta con archivo aún, puede pegar aquí la lista de columnas, tipos y reglas esperadas."
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#1E4E8C] focus:ring-2 focus:ring-[#1E4E8C]/15 transition-all resize-y"
+            />
+            <p className="text-[10px] text-slate-500 mt-1">
+              TOTALiA® integrará de forma coherente todos los documentos cargados junto con sus notas escritas, sugerirá el formato más adecuado y le indicará exactamente qué encontró y qué información falta si los insumos están incompletos.
+            </p>
+          </div>
+
+          {packageValidation.warnings.length > 0 && (
+            <div className="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50/70 text-[11px] text-amber-900 flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+              <span>{packageValidation.warnings[0]}</span>
+            </div>
+          )}
+
+          {/* Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="text-[11px] text-slate-600">
+              {attachedDocs.length > 0 || userNotes.trim().length > 0 ? (
+                <span>
+                  Paquete actual:{' '}
+                  <strong className="text-slate-900">
+                    {attachedDocs.length} documento(s)
+                  </strong>
+                  {userNotes.trim().length > 0
+                    ? ' + datos escritos'
+                    : ''}
+                </span>
+              ) : (
+                <span>
+                  Adjunte uno o varios documentos o redacte las especificaciones técnicas arriba.
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1163,68 +1956,89 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                   <span>Cancelar interpretación</span>
                 </button>
               )}
+
+              {packageValidation.canRunScenarioABComparison && (
+                <button
+                  type="button"
+                  disabled={isAnalyzing || uploadStats.isUploading || !packageValidation.ok}
+                  onClick={() => handleAnalyzeWithTotalia(true)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-[#1E4E8C] disabled:opacity-50 text-slate-800 hover:text-[#1E4E8C] font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileDiff className="w-3.5 h-3.5" />
+                  <span>Comparar Oficial vs. Análisis interno (A vs. B)</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                disabled={isAnalyzing}
+                disabled={isAnalyzing || uploadStats.isUploading || !packageValidation.ok}
                 onClick={() => handleAnalyzeWithTotalia(false)}
-                className={`px-4 py-2 rounded-lg font-semibold shadow-xs transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer ${
-                  complementaryFile
-                    ? 'border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 disabled:text-slate-400'
-                    : 'bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white hover:shadow'
-                }`}
+                className="px-4 py-2 rounded-lg bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-300 disabled:text-slate-500 text-white font-semibold shadow-xs transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer"
               >
-                {isAnalyzing && !complementaryFile ? (
+                {uploadStats.isUploading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>{analysisProgressLabel || 'Interpretando anexo normativo con TOTALiA®...'}</span>
+                    <span>Subiendo documentos ({uploadStats.overallPercent}%)...</span>
+                  </>
+                ) : isAnalyzing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Analizando ({analysisProgress.percent}%)...</span>
                   </>
                 ) : interpretation ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Interpretar solo Escenario A</span>
+                    <span>Re-analizar paquete con TOTALiA®</span>
                   </>
                 ) : (
                   <>
                     <FileCheck2 className="w-4 h-4" />
-                    <span>Interpretar con TOTALiA® (Escenario A)</span>
+                    <span>Analizar insumos con TOTALiA®</span>
                   </>
                 )}
               </button>
-              {complementaryFile && (
-                <button
-                  type="button"
-                  disabled={isAnalyzing}
-                  onClick={() => handleAnalyzeWithTotalia(true)}
-                  className="px-4 py-2 rounded-lg bg-[#1E4E8C] hover:bg-[#163A69] disabled:bg-slate-400 text-white font-semibold shadow-xs hover:shadow transition-all duration-150 active:scale-[0.98] flex items-center gap-2 cursor-pointer"
-                >
-                  {isAnalyzing ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>{analysisProgressLabel || 'Comparando Escenario A vs. B...'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <FileDiff className="w-4 h-4" />
-                      <span>Interpretar y comparar Escenario A vs. B</span>
-                    </>
-                  )}
-                </button>
-              )}
             </div>
           </div>
+        </div>
+
+        {/* Live Advancing Analysis Status Bar */}
+        {isAnalyzing && (
+          <TotaliaAnalysisProgressBar
+            percent={analysisProgress.percent}
+            phase={analysisProgress.phase}
+            label={analysisProgress.label}
+            detail={analysisProgress.detail}
+            elapsedSeconds={analysisElapsedSec}
+            attempt={analysisProgress.attempt}
+            maxAttempts={analysisProgress.maxAttempts}
+            modelLabel={analysisProgress.modelLabel}
+            onCancel={handleCancelAnalysis}
+          />
         )}
 
-        {/* Error Display */}
+        {/* Error Display with Direct Retry */}
         {errorMsg && (
           <div
             role="alert"
-            className="p-3 rounded-md border border-rose-300 bg-rose-50 text-rose-900 flex items-start gap-2"
+            className="p-3 rounded-lg border border-rose-300 bg-rose-50 text-rose-900 flex flex-wrap items-start justify-between gap-3"
           >
-            <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold">No se pudo completar la operación</div>
-              <p className="text-[11px] mt-0.5">{errorMsg}</p>
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">No se pudo completar la operación</div>
+                <p className="text-[11px] mt-0.5">{errorMsg}</p>
+              </div>
             </div>
+            {packageValidation.ok && !isAnalyzing && (
+              <button
+                type="button"
+                onClick={() => void handleAnalyzeWithTotalia(lastAnalyzeModeWasAB)}
+                className="px-3 py-1.5 rounded-md border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reintentar análisis</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -1239,16 +2053,61 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                   <span>Interpretación lista para revisión humana</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                  <span className="font-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
-                    Doc: {normativeSourceDoc.id} · {normativeSourceDoc.sha256}
+                  <span className="font-mono text-slate-600">
+                    {normativeSourceDoc.id} · Confianza: <strong className="text-slate-900">{interpretation.confidenceLevel}</strong>
                   </span>
-                  <span className="font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
-                    Confianza: {interpretation.confidenceLevel}
-                  </span>
+                  <ProcessedStructureExportMenu
+                    label="Exportar estructura"
+                    exportInput={{
+                      outputName: previewApplied.draft.name,
+                      outputCode: previewApplied.draft.code,
+                      family:
+                        outputTypes.find((t) => t.id === previewApplied.matchedOutputTypeId)
+                          ?.family || interpretation.suggestedOutputConfig.recommendedFamily,
+                      jurisdiction: previewApplied.matchedCountry,
+                      regulator: previewApplied.matchedRegulatorName,
+                      fileNamePattern: previewApplied.draft.composition.fileNamePattern,
+                      formatSettings: extractFormatSettingsFromDraft(
+                        previewApplied.draft,
+                        outputTypes.find((t) => t.id === previewApplied.matchedOutputTypeId) ||
+                          outputTypes[0]
+                      ),
+                      fields: previewApplied.draft.fields,
+                      sections: previewApplied.draft.sections,
+                      validationRules: previewApplied.draft.validationRules,
+                      interpretation,
+                    }}
+                  />
                 </div>
               </div>
               <p className="text-slate-700 leading-relaxed">{interpretation.summary}</p>
+              {((interpretation.additionalSources &&
+                interpretation.additionalSources.length > 0) ||
+                interpretation.writtenContextProvided) && (
+                <div className="pt-1.5 border-t border-blue-200/70 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600">
+                  <span className="font-semibold text-slate-700">Fuentes integradas:</span>
+                  {interpretation.additionalSources?.map((src, idx) => (
+                    <span
+                      key={`${src.fileName}-${idx}`}
+                      className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-700"
+                    >
+                      {src.fileName} ({src.role})
+                    </span>
+                  ))}
+                  {interpretation.writtenContextProvided && (
+                    <span className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-700">
+                      Datos escritos del usuario
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
+
+            {/* Sufficiency & Coherence Diagnostic: Qué encontró vs. Qué falta */}
+            <TotaliaSufficiencyCard
+              interpretation={interpretation}
+              onAddMoreInputs={handleFocusPackageInputs}
+            />
 
             {/* Explicit Scenario Switcher (Escenario A vs Escenario B) */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -2337,7 +3196,7 @@ export const NormativeAnnexImportPanel: React.FC<NormativeAnnexImportPanelProps>
                   )}
                   <ScenarioABDocumentComparisonTabView
                     comparison={documentComparisonReport}
-                    hasComplementaryFileSelected={Boolean(complementaryFile)}
+                    hasComplementaryFileSelected={Boolean(internalAnalysisDoc)}
                     acceptedProposalIds={acceptedComparisonProposalIds}
                     onToggleProposal={handleToggleComparisonProposal}
                     onApplyAcceptedProposals={handleApplyAcceptedComparisonProposals}

@@ -22,13 +22,10 @@ import {
   LifecycleStatus,
 } from '../domain/types';
 import {
-  WizardFormatSelection,
-  buildWizardAssociationRecords,
   findSimilarReusableOutputs,
 } from '../domain/engine';
 import { HelpTooltip } from './HelpTooltip';
 import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
-import { SimplifiedOutputWizardModal } from './SimplifiedOutputWizardModal';
 import { generateAndDownloadWordManual } from '../utils/generateWordManual';
 
 export const DashboardCatalogView: React.FC = () => {
@@ -58,6 +55,8 @@ export const DashboardCatalogView: React.FC = () => {
     setActiveModule,
     exportDomainJson,
     resetDemoData,
+    openOutputWizard,
+    wizardSession,
     notify,
   } = useConfigurator();
 
@@ -72,9 +71,6 @@ export const DashboardCatalogView: React.FC = () => {
   const [simPurposeText, setSimPurposeText] = useState<string>('');
   const [simFieldNamesText, setSimFieldNamesText] = useState<string>('');
   const [simFamily, setSimFamily] = useState<string>('ALL');
-
-  // Modal: Simplified Output Creation Assistant
-  const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
 
   // Modal: Create New Revision
   const [revisionTarget, setRevisionTarget] = useState<ConfiguredOutput | null>(null);
@@ -246,57 +242,7 @@ export const DashboardCatalogView: React.FC = () => {
   ]);
 
   const openCreateOutputModal = () => {
-    setShowCreateModal(true);
-  };
-
-  const handleWizardCreateOutput = (
-    created: ConfiguredOutput,
-    formatSelections: WizardFormatSelection[],
-    openAdvancedBuilder: boolean
-  ) => {
-    saveConfiguredOutput(created, true);
-
-    const outType = outputTypes.find((t) => t.id === created.outputTypeId);
-    const { records, skipped } = buildWizardAssociationRecords({
-      selections: formatSelections,
-      configuredOutput: created,
-      outputType: outType,
-      formats: regulatoryFormats,
-      transmissionTypes,
-      existingAssociations: associations,
-      entityScope: globalEntity,
-      environment: globalEnvironment,
-      deliveryChannelId: created.defaultDeliveryChannelId || deliveryChannels[0]?.id || 'CHAN-MANUAL-01',
-      activeUserRole,
-      nowDate: created.updatedAt,
-    });
-
-    records.forEach((assoc) => saveAssociation(assoc, true));
-
-    setSelectedOutputId(created.id);
-    setShowCreateModal(false);
-
-    const assocSummary =
-      records.length > 0
-        ? ` y asociada a ${records.length} formato(s) de destino`
-        : '';
-    const skippedNotice =
-      skipped.length > 0
-        ? ` (${skipped.length} formato(s) omitido(s) por validación: ${skipped[0].reason})`
-        : '';
-
-    if (openAdvancedBuilder) {
-      openOutputInBuilder(created.id, 2);
-      notify(
-        skipped.length > 0 ? 'warning' : 'success',
-        `Salida "${created.code}" (v${created.version} · ${created.fields.length} campos${assocSummary}) abierta en el Diagramador visual (Paso 2).${skippedNotice}`
-      );
-    } else {
-      notify(
-        skipped.length > 0 ? 'warning' : 'success',
-        `Salida "${created.code}" (v${created.version} · ${created.fields.length} campos${assocSummary}) creada en borrador.${skippedNotice}`
-      );
-    }
+    openOutputWizard({ resume: false });
   };
 
   const renderStatusBadge = (status: LifecycleStatus) => {
@@ -978,30 +924,7 @@ export const DashboardCatalogView: React.FC = () => {
         </div>
       </div>
 
-      {/* Modal 1: Simplified 4-Step Enterprise Assistant with Handoff to Opciones Avanzadas */}
-      <SimplifiedOutputWizardModal
-        isOpen={showCreateModal}
-        onClose={() => setShowCreateModal(false)}
-        outputTypes={outputTypes}
-        receivingOrganisms={receivingOrganisms}
-        regulatoryFormats={regulatoryFormats}
-        transmissionTypes={transmissionTypes}
-        existingAssociations={associations}
-        existingCodes={existingCodes}
-        responsibleUser={activeUserRole}
-        globalEntity={globalEntity}
-        globalPeriod={globalPeriod}
-        globalEnvironment={globalEnvironment}
-        defaultContractId={dataContracts[0]?.id}
-        defaultChannelId={deliveryChannels[0]?.id}
-        defaultContractName={dataContracts[0]?.name}
-        defaultChannelName={
-          deliveryChannels[0]
-            ? `${deliveryChannels[0].name} (${deliveryChannels[0].protocol})`
-            : undefined
-        }
-        onCreateOutput={handleWizardCreateOutput}
-      />
+      {/* Wizard modal is mounted globally in App shell so sessions persist across Opciones Avanzadas */}
 
       {/* Modal 2: Create Revision */}
       {revisionTarget && (

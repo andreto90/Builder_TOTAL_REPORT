@@ -415,3 +415,171 @@ test('interpretNormativeAnnex rejects unsupported complementary document extensi
   );
 });
 
+test('interpretNormativeAnnex processes multi-document packages (official annex + technical doc + internal analysis + written notes) coherently', async () => {
+  const techTextBytes = Buffer.from(
+    'campo,tipo,longitud\ncodigo_entidad,Texto,10\nvalor_saldo,Decimal,18\n',
+    'utf8'
+  );
+  const internalBytes = Buffer.from('%PDF-1.4\n% Internal regulatory analysis\n%%EOF\n', 'utf8');
+  let capturedPartsText = '';
+
+  const result = await interpretNormativeAnnex(
+    {
+      documents: [
+        {
+          fileName: 'anexo_oficial_sfc.pdf',
+          mimeType: 'application/pdf',
+          base64Data: SAMPLE_PDF_BASE64,
+          role: 'Anexo normativo oficial',
+        },
+        {
+          fileName: 'diccionario_tecnico.csv',
+          mimeType: 'text/csv',
+          base64Data: techTextBytes.toString('base64'),
+          role: 'Documento técnico / especificación',
+        },
+        {
+          fileName: 'analisis_regulatorio_interno.pdf',
+          mimeType: 'application/pdf',
+          base64Data: internalBytes.toString('base64'),
+          role: 'Análisis regulatorio interno',
+        },
+      ],
+      userNotes: 'Entrega mensual SFC Colombia con separador punto y coma y encabezado en fila 1.',
+    },
+    {
+      generateContentFn: async (req) => {
+        capturedPartsText = req.parts
+          .map((p) => ('text' in p ? p.text : '[binary]'))
+          .join('\n');
+        return { text: makeValidGeminiPayload() };
+      },
+    }
+  );
+
+  assert.equal(result.additionalSources?.length, 3);
+  assert.equal(result.writtenContextProvided, true);
+  assert.equal(result.sourceFileName, 'anexo_oficial_sfc.pdf');
+  assert.equal(result.complementarySourceFileName, 'analisis_regulatorio_interno.pdf');
+  assert.equal(result.interpretationScenario, 'B_ANEXO_Y_ANALISIS_INTERNO');
+  assert.ok(result.sufficiencyAssessment);
+  assert.equal(result.sufficiencyAssessment?.status, 'Suficiente');
+  assert.match(capturedPartsText, /SÍNTESIS MULTI-DOCUMENTO COHERENTE/);
+  assert.match(capturedPartsText, /diccionario_tecnico\.csv/);
+  assert.match(capturedPartsText, /DATOS ESCRITOS Y ACLARACIONES TÉCNICAS DEL USUARIO/);
+});
+
+test('interpretNormativeAnnex supports written-only specifications and flags Insuficiente when 0 fields are found', async () => {
+  const result = await interpretNormativeAnnex(
+    {
+      userNotes:
+        'Necesitamos configurar el nuevo reporte regulatorio de liquidez de Colombia, pero aún solo tenemos el borrador de la circular sin tabla de columnas.',
+    },
+    {
+      generateContentFn: async () => ({
+        text: JSON.stringify({
+          summary: 'Se identificó contexto general de liquidez pero no hay tabla de campos.',
+          confidenceLevel: 'Baja',
+          detectedDocumentMeta: {
+            documentTitle: 'Borrador circular liquidez',
+            normativeReference: '',
+            documentVersion: '',
+            publicationDate: '',
+            country: 'Colombia',
+            regulatorShortOrName: 'SFC',
+            formatCode: '',
+            formatName: 'Reporte de liquidez',
+            periodicity: 'No especificado',
+            reportingModality: 'No especificado',
+            applicableEntityTypes: [],
+          },
+          suggestedOutputConfig: {
+            outputName: 'Reporte de liquidez',
+            outputCode: 'LIQ_BORRADOR',
+            description: 'Pendiente de especificación técnica',
+            recommendedFamily: 'CSV',
+            encoding: 'UTF-8',
+            fileNamePattern: '{entidad}_LIQ_{periodo}.csv',
+            delimiter: ';',
+            decimalSeparator: '.',
+            includeHeader: true,
+            includeFooter: false,
+            includeControlTotals: false,
+            emptyDatasetPolicy: 'Producir vacío válido',
+            xmlRootElement: '',
+            xmlNamespace: '',
+            hasHeaderRecord: false,
+            hasFooterControlRecord: false,
+          },
+          suggestedSections: [],
+          suggestedFields: [],
+          suggestedValidations: [],
+          uninterpretedItems: [],
+        }),
+      }),
+    }
+  );
+
+  assert.equal(result.sourceKind, 'written_notes');
+  assert.equal(result.writtenContextProvided, true);
+  assert.equal(result.sufficiencyAssessment?.status, 'Insuficiente');
+  assert.ok(
+    result.sufficiencyAssessment?.foundItems.some((f) => /Jurisdicción/i.test(f.area))
+  );
+  assert.ok(
+    result.sufficiencyAssessment?.missingRequirements.some(
+      (m) => m.impact === 'Bloqueante' && /campos/i.test(m.area)
+    )
+  );
+});
+
+test('interpretNormativeAnnex emits ordered progress phases and fails over to fallback model on HTTP 503', async () => {
+  const progressEvents: Array<{ phase: string; percent: number; label: string }> = [];
+  const modelsUsed: string[] = [];
+
+  const result = await interpretNormativeAnnex(
+    {
+      documents: [
+        {
+          fileName: 'anexo_buffer_test.pdf',
+          mimeType: 'application/pdf',
+          buffer: SAMPLE_PDF_BYTES,
+          role: 'Anexo normativo oficial',
+        },
+      ],
+    },
+    {
+      maxRetries: 2,
+      baseBackoffMs: 10,
+      sleepFn: async () => {},
+      onProgress: (ev) => {
+        progressEvents.push({
+          phase: ev.phase,
+          percent: ev.percent,
+          label: ev.label,
+        });
+      },
+      generateContentFn: async ({ model }) => {
+        modelsUsed.push(model || 'unknown');
+        if (modelsUsed.length === 1) {
+          const err = new Error('503 UNAVAILABLE high demand') as Error & { status: number };
+          err.status = 503;
+          throw err;
+        }
+        return { text: makeValidGeminiPayload() };
+      },
+    }
+  );
+
+  assert.equal(result.sourceSha256, EXPECTED_FULL_SHA256);
+  assert.deepEqual(modelsUsed, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.ok(progressEvents.some((e) => e.phase === 'extracting'));
+  assert.ok(progressEvents.some((e) => e.phase === 'preparing'));
+  assert.ok(progressEvents.some((e) => e.phase === 'analyzing'));
+  assert.ok(progressEvents.some((e) => e.phase === 'retrying'));
+  assert.ok(progressEvents.some((e) => e.phase === 'validating'));
+  assert.equal(progressEvents[progressEvents.length - 1]?.percent, 100);
+});
+
+
+

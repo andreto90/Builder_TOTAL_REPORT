@@ -145,6 +145,8 @@ export const VisualOutputBuilderView: React.FC = () => {
     addReceivingOrganism,
     createRegulatoryFormat,
     editRegulatoryFormat,
+    wizardSession,
+    returnFromAdvancedBuilderToWizard,
     notify,
   } = useConfigurator();
 
@@ -1572,8 +1574,38 @@ export const VisualOutputBuilderView: React.FC = () => {
     [deliveryChannels, draft.defaultDeliveryChannelId]
   );
 
+  const isLinkedToActiveWizard = Boolean(
+    wizardSession && wizardSession.draftOutputId === draft.id
+  );
+
   return (
     <div className="space-y-4">
+      {isLinkedToActiveWizard && wizardSession && (
+        <div
+          data-testid="builder-return-to-wizard-bar"
+          className="sticky top-0 z-30 bg-[#0F1F38] text-white border border-slate-800 rounded-md px-4 py-2.5 shadow-md flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 text-xs">
+            <span className="font-semibold">
+              Opciones avanzadas del asistente · Paso {wizardSession.returnStep} de 4
+            </span>
+            <span className="text-slate-400 hidden sm:inline">·</span>
+            <span className="text-slate-300 text-[11px] truncate hidden sm:inline">
+              Los ajustes en campos, validaciones o formato se sincronizarán automáticamente al regresar.
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="return-to-wizard-btn"
+            onClick={() => returnFromAdvancedBuilderToWizard(draft)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-white text-[#0F1F38] hover:bg-slate-100 text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Volver al asistente (Paso {wizardSession.returnStep})</span>
+          </button>
+        </div>
+      )}
+
       {/* Top Bar: Output Selector, Status, and Save Action */}
       <div className="bg-white border border-slate-200 rounded-md p-4 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">

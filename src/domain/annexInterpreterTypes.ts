@@ -35,6 +35,7 @@ import {
   classifyIntegrityHash,
   computeCanonicalOutputFingerprint,
 } from './cryptoIntegrity.ts';
+import { reconcileAnnexOutputCoherence } from './annexCoherence.ts';
 
 export const ACCEPTED_ANNEX_EXTENSIONS = [
   '.pdf',
@@ -46,14 +47,67 @@ export const ACCEPTED_ANNEX_EXTENSIONS = [
   '.jpg',
   '.jpeg',
   '.webp',
+  '.txt',
+  '.csv',
+  '.xml',
+  '.xsd',
+  '.json',
+  '.md',
 ] as const;
 
 export const ACCEPTED_ANNEX_INPUT_ATTR =
-  '.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,image/png,image/jpeg,image/webp';
+  '.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.txt,.csv,.xml,.xsd,.json,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,image/png,image/jpeg,image/webp,text/plain,text/csv,application/xml,text/xml,application/json,text/markdown';
 
 export const MAX_ANNEX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
 
-export type AnnexUploadKind = 'pdf' | 'word_docx' | 'word_doc' | 'excel' | 'image';
+export type AnnexUploadKind =
+  | 'pdf'
+  | 'word_docx'
+  | 'word_doc'
+  | 'excel'
+  | 'image'
+  | 'text_spec'
+  | 'written_notes';
+
+export type AnnexPackageDocumentRole =
+  | 'Anexo normativo oficial'
+  | 'Documento técnico / especificación'
+  | 'Análisis regulatorio interno'
+  | 'Circular / instructivo'
+  | 'Plantilla / archivo de ejemplo';
+
+export interface AnnexSourceDocumentSummary {
+  fileName: string;
+  role: AnnexPackageDocumentRole;
+  kind: AnnexUploadKind;
+  sha256?: string;
+  sizeBytes?: number;
+}
+
+export type AnnexSufficiencyStatus = 'Suficiente' | 'Parcial' | 'Insuficiente';
+
+export interface AnnexFoundItem {
+  area: string;
+  detail: string;
+  sourceRef?: string;
+}
+
+export interface AnnexMissingRequirement {
+  area: string;
+  detail: string;
+  impact: 'Bloqueante' | 'Recomendado';
+  suggestedInput: string;
+}
+
+export interface AnnexSufficiencyAssessment {
+  status: AnnexSufficiencyStatus;
+  summaryHeadline: string;
+  formatRationale: string;
+  coherenceSummary: string;
+  coherenceIssues: string[];
+  foundItems: AnnexFoundItem[];
+  missingRequirements: AnnexMissingRequirement[];
+}
 
 export interface AnnexFileValidationResult {
   ok: boolean;
@@ -143,10 +197,37 @@ export function validateAnnexUploadFile(
     return { ok: true, kind: 'image', extension: ext || '.png', normalizedMimeType: resolvedMime };
   }
 
+  if (
+    ext === '.txt' ||
+    ext === '.csv' ||
+    ext === '.xml' ||
+    ext === '.xsd' ||
+    ext === '.json' ||
+    ext === '.md' ||
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/xml' ||
+    mimeType === 'application/json'
+  ) {
+    const resolvedMime =
+      ext === '.csv'
+        ? 'text/csv'
+        : ext === '.xml' || ext === '.xsd'
+        ? 'application/xml'
+        : ext === '.json'
+        ? 'application/json'
+        : 'text/plain';
+    return {
+      ok: true,
+      kind: 'text_spec',
+      extension: ext || '.txt',
+      normalizedMimeType: resolvedMime,
+    };
+  }
+
   return {
     ok: false,
     error:
-      'Tipo de archivo no admitido. Cargue un anexo normativo en PDF (.pdf), Word (.docx / .doc), Excel (.xlsx / .xls) o imagen (.png, .jpg, .webp).',
+      'Tipo de archivo no admitido. Cargue PDF (.pdf), Word (.docx / .doc), Excel (.xlsx / .xls), texto técnico (.txt, .csv, .xml, .xsd, .json, .md) o imagen (.png, .jpg, .webp).',
   };
 }
 
@@ -278,6 +359,10 @@ export interface NormativeAnnexInterpretation {
   complementarySourceFileName?: string;
   complementarySourceKind?: AnnexUploadKind;
   complementarySourceSha256?: string;
+  additionalSources?: AnnexSourceDocumentSummary[];
+  writtenContextProvided?: boolean;
+  writtenContextExcerpt?: string;
+  sufficiencyAssessment?: AnnexSufficiencyAssessment;
   summary: string;
   confidenceLevel: 'Alta' | 'Media' | 'Baja';
   detectedDocumentMeta: {
@@ -1171,8 +1256,11 @@ export function buildConfiguredOutputFromInterpretation(params: {
     selection,
   } = params;
 
-  const meta = interpretation.detectedDocumentMeta;
-  const cfg = interpretation.suggestedOutputConfig;
+  const { interpretation: coherentInterpretation } =
+    reconcileAnnexOutputCoherence(interpretation);
+
+  const meta = coherentInterpretation.detectedDocumentMeta;
+  const cfg = coherentInterpretation.suggestedOutputConfig;
 
   const matchedCountry =
     selection?.overrideCountry?.trim() ||
@@ -1214,7 +1302,7 @@ export function buildConfiguredOutputFromInterpretation(params: {
     ? new Set(selection.acceptedValidationIndices)
     : null;
 
-  const filteredFieldEntries = interpretation.suggestedFields
+  const filteredFieldEntries = coherentInterpretation.suggestedFields
     .map((pf, originalIndex) => {
       const override = selection?.fieldOverrides?.[originalIndex];
       const merged: InterpretedFieldProposal = override
@@ -1463,7 +1551,7 @@ export function buildConfiguredOutputFromInterpretation(params: {
 
   // Build normalized section definitions (reusable by future visual diagrammer)
   const sectionMap = new Map<string, OutputSectionDefinition>();
-  for (const sec of interpretation.suggestedSections || []) {
+  for (const sec of coherentInterpretation.suggestedSections || []) {
     const sid = buildStableSectionId(sec.recordSection, sec.recordTypeCode);
     if (!sectionMap.has(sid)) {
       sectionMap.set(sid, {
@@ -1553,6 +1641,7 @@ export function buildConfiguredOutputFromInterpretation(params: {
               : ';',
           decimalSeparator: cfg.decimalSeparator === '.' ? '.' : ',',
           includeHeader: Boolean(cfg.includeHeader),
+          bom: cfg.encoding === 'UTF-8 con BOM',
         }
       : undefined;
 
@@ -1699,11 +1788,22 @@ export function buildConfiguredOutputFromInterpretation(params: {
 
   const deliveryConditionsNote = buildDeliveryConditionsNote(delivery);
 
+  const resolvedCompositionDelimiter: ConfiguredOutput['composition']['delimiter'] =
+    outputType.family === 'CSV'
+      ? csvOverride?.delimiter || ';'
+      : outputType.family === 'TXT'
+      ? txtOverride?.mode === 'Ancho fijo'
+        ? 'Ancho fijo'
+        : cfg.delimiter && cfg.delimiter !== 'N/A'
+        ? cfg.delimiter
+        : '|'
+      : 'N/A';
+
   const draft: ConfiguredOutput = {
     ...baseDraft,
     status: 'Borrador',
     description:
-      (cfg.description || interpretation.summary || baseDraft.description) +
+      (cfg.description || coherentInterpretation.summary || baseDraft.description) +
       uninterpretedNotes,
     composition: {
       ...baseDraft.composition,
@@ -1712,7 +1812,7 @@ export function buildConfiguredOutputFromInterpretation(params: {
         cfg.fileNamePattern.trim() ||
         baseDraft.composition.fileNamePattern,
       encoding: resolvedEncoding,
-      delimiter: cfg.delimiter || baseDraft.composition.delimiter,
+      delimiter: resolvedCompositionDelimiter,
       decimalSeparator: cfg.decimalSeparator || baseDraft.composition.decimalSeparator,
       includeHeader: cfg.includeHeader,
       includeFooter: cfg.includeFooter,

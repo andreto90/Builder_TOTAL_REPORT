@@ -35,6 +35,7 @@ import { VersionGovernanceView } from './components/VersionGovernanceView';
 import { TotaliaAssistantView } from './components/TotaliaAssistantView';
 import { ExecutionSimulatorView } from './components/ExecutionSimulatorView';
 import { HelpTooltip } from './components/HelpTooltip';
+import { SimplifiedOutputWizardModal } from './components/SimplifiedOutputWizardModal';
 import { getCutoffDateForPeriod } from './domain/engine';
 import { DRIVE_LOGO_FALLBACK_URL, TotalReportLogo } from './components/TotalReportLogo';
 
@@ -113,6 +114,18 @@ const EnterpriseWorkspaceShell: React.FC = () => {
     resetDemoData,
     totaliaSuggestions,
     configuredOutputs,
+    outputTypes,
+    receivingOrganisms,
+    regulatoryFormats,
+    transmissionTypes,
+    associations,
+    dataContracts,
+    deliveryChannels,
+    isWizardOpen,
+    wizardSession,
+    closeOutputWizard,
+    handoffWizardToAdvancedBuilder,
+    completeOutputWizard,
   } = useConfigurator();
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
@@ -628,6 +641,37 @@ const EnterpriseWorkspaceShell: React.FC = () => {
           {activeModule === 'simulator' && <ExecutionSimulatorView />}
         </main>
       </div>
+
+      {/* Global Output Configuration Wizard (preserves session across Opciones Avanzadas round-trips) */}
+      <SimplifiedOutputWizardModal
+        isOpen={isWizardOpen}
+        onClose={() => closeOutputWizard({ keepSession: false })}
+        resumeSession={wizardSession}
+        outputTypes={outputTypes}
+        receivingOrganisms={receivingOrganisms}
+        regulatoryFormats={regulatoryFormats}
+        transmissionTypes={transmissionTypes}
+        existingAssociations={associations}
+        existingCodes={configuredOutputs
+          .filter((o) => !wizardSession?.draftOutputId || o.id !== wizardSession.draftOutputId)
+          .map((o) => o.code)}
+        responsibleUser={activeUserRole}
+        globalEntity={globalEntity}
+        globalPeriod={globalPeriod}
+        globalEnvironment={globalEnvironment}
+        defaultContractId={dataContracts[0]?.id}
+        defaultChannelId={deliveryChannels[0]?.id}
+        defaultContractName={dataContracts[0]?.name}
+        defaultChannelName={
+          deliveryChannels[0]
+            ? `${deliveryChannels[0].name} (${deliveryChannels[0].protocol})`
+            : undefined
+        }
+        onOpenAdvancedOptions={(draft, snapshot, targetStep) =>
+          handoffWizardToAdvancedBuilder(draft, snapshot, targetStep)
+        }
+        onCreateOutput={completeOutputWizard}
+      />
     </div>
   );
 };

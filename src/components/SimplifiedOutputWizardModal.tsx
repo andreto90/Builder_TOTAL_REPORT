@@ -1,21 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
   ArrowLeft,
   ArrowRight,
-  ArrowUp,
   Check,
   CheckCircle2,
   FileCode2,
   Layers,
   Link2,
-  Plus,
   RotateCcw,
   Search,
   ShieldCheck,
   Sliders,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -60,15 +56,46 @@ import { useConfigurator } from '../context/ConfiguratorContext';
 import {
   AppliedAnnexInterpretationResult,
   NormativeAnnexInterpretation,
+  buildConfiguredOutputFromInterpretation,
 } from '../domain/annexInterpreterTypes';
 import { NormativeAnnexImportPanel } from './NormativeAnnexImportPanel';
+import { ProcessedStructureExportMenu } from './ProcessedStructureExportMenu';
 import { SearchableSelector, SearchableSelectorOption } from './SearchableSelector';
 import { SimilarOutputsRecommendationPanel } from './SimilarOutputsRecommendationPanel';
 import { TotalReportLogo } from './TotalReportLogo';
+import {
+  WizardFieldUpdatePatch,
+  WizardGraphicalStructureEditor,
+} from './WizardGraphicalStructureEditor';
+import {
+  WizardGuidanceStrip,
+  WizardHelpTooltip,
+  WizardReadinessSummary,
+} from './WizardGuidance';
+import {
+  WizardGuidanceActionKey,
+  computeWizardGuidance,
+} from '../domain/wizardGuidance';
+import {
+  WizardOutputFormatSettings,
+  buildWizardLiveOutputPreview,
+  extractFormatSettingsFromDraft,
+  getDefaultWizardFormatSettings,
+  getSeparatorMetadata,
+  reorderWizardFields,
+} from '../domain/wizardStructurePreview';
+import {
+  CUSTOM_REGULATOR_SENTINEL,
+  TotaliaPersistedPackageState,
+  WizardAppliedAiMeta,
+  WizardSessionSnapshot,
+  createEmptyTotaliaPackageState,
+} from '../domain/wizardSessionTypes';
 
 interface SimplifiedOutputWizardModalProps {
   isOpen: boolean;
   onClose: () => void;
+  resumeSession?: WizardSessionSnapshot | null;
   outputTypes: OutputType[];
   receivingOrganisms: ReceivingOrganismDefinition[];
   regulatoryFormats: RegulatoryFormat[];
@@ -83,6 +110,11 @@ interface SimplifiedOutputWizardModalProps {
   defaultChannelId?: string;
   defaultContractName?: string;
   defaultChannelName?: string;
+  onOpenAdvancedOptions?: (
+    draft: ConfiguredOutput,
+    snapshot: WizardSessionSnapshot,
+    targetBuilderStep?: number
+  ) => void;
   onCreateOutput: (
     created: ConfiguredOutput,
     formatSelections: WizardFormatSelection[],
@@ -100,18 +132,17 @@ const FAMILY_DESCRIPTIONS: Record<TechnicalFamily, string> = {
   XLSX: 'Hoja de cálculo tabular',
 };
 
-const CUSTOM_REGULATOR_SENTINEL = '__CUSTOM_REGULATOR__';
-
 const WIZARD_STEPS = [
-  { id: 1 as const, label: 'Definición inicial', detail: 'Nombre, archivo y entidad' },
-  { id: 2 as const, label: 'Estructura de campos', detail: 'Plantilla y columnas' },
-  { id: 3 as const, label: 'Asociar formatos', detail: 'Uno o más destinos' },
-  { id: 4 as const, label: 'Revisión y creación', detail: 'Resumen y vínculos' },
+  { id: 1 as const, label: 'Definición inicial', detail: 'Anexo o identidad' },
+  { id: 2 as const, label: 'Estructura y vista previa', detail: 'Columnas y formato' },
+  { id: 3 as const, label: 'Asociar formatos', detail: 'Destinos regulatorios' },
+  { id: 4 as const, label: 'Revisión y creación', detail: 'Resumen y exportación' },
 ];
 
 export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalProps> = ({
   isOpen,
   onClose,
+  resumeSession = null,
   outputTypes,
   receivingOrganisms,
   regulatoryFormats,
@@ -126,9 +157,12 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
   defaultChannelId = 'CHAN-MANUAL-01',
   defaultContractName = 'Cartera y Operaciones',
   defaultChannelName = 'Descarga controlada (Manual)',
+  onOpenAdvancedOptions,
   onCreateOutput,
 }) => {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [creationMode, setCreationMode] = useState<'totalia' | 'manual'>('totalia');
+  const [draftOutputId, setDraftOutputId] = useState<string | undefined>(undefined);
   const [name, setName] = useState<string>('Reporte Regulatorio de Cartera');
   const [outputTypeId, setOutputTypeId] = useState<string>(outputTypes[0]?.id || 'TYPE-CSV-01');
   const [jurisdiction, setJurisdiction] =
@@ -142,11 +176,12 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
   const [annexZeroFieldsDetected, setAnnexZeroFieldsDetected] = useState<boolean>(false);
   const [fields, setFields] = useState<StructureField[]>([]);
   const [nameError, setNameError] = useState<string>('');
-
-  // Quick field add bar state in Step 2
-  const [quickLabel, setQuickLabel] = useState<string>('');
-  const [quickDataType, setQuickDataType] = useState<StructureField['dataType']>('Texto');
-  const [quickRequired, setQuickRequired] = useState<boolean>(true);
+  const [formatSettings, setFormatSettings] = useState<WizardOutputFormatSettings>(() =>
+    getDefaultWizardFormatSettings(outputTypes[0])
+  );
+  const [requestedFormatFieldId, setRequestedFormatFieldId] = useState<string | null>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const customRegulatorInputRef = useRef<HTMLInputElement>(null);
 
   // Step 3: Multi-format association state
   const [formatSelections, setFormatSelections] = useState<WizardFormatSelection[]>([]);
@@ -167,30 +202,19 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     duplicateOutputIndependently,
   } = useConfigurator();
 
-  // TOTALiA® Normative Annex Import State
-  const [showAnnexImporter, setShowAnnexImporter] = useState<boolean>(false);
+  // TOTALiA® Normative Annex Import State (persisted across steps & Opciones Avanzadas hops)
+  const [showAnnexImporter, setShowAnnexImporter] = useState<boolean>(true);
+  const [totaliaState, setTotaliaState] = useState<TotaliaPersistedPackageState>(() =>
+    createEmptyTotaliaPackageState()
+  );
+  const [externalAnalyzeTrigger, setExternalAnalyzeTrigger] = useState<number>(0);
+  const [pendingStepGuard, setPendingStepGuard] = useState<{
+    kind: 'unanalyzed' | 'unapplied';
+    targetStep: 1 | 2 | 3 | 4;
+  } | null>(null);
   const [appliedInterpretation, setAppliedInterpretation] =
     useState<NormativeAnnexInterpretation | null>(null);
-  const [appliedAiMeta, setAppliedAiMeta] = useState<{
-    outputCode?: string;
-    purpose?: string;
-    description?: string;
-    dataContractId?: string;
-    sections?: OutputSectionDefinition[];
-    composition?: Partial<ConfiguredOutput['composition']>;
-    validationRules?: OutputValidationRule[];
-    defaultDeliveryChannelId?: string;
-    signatureServiceRef?: string;
-    encryptionPolicy?: ConfiguredOutput['encryptionPolicy'];
-    deliveryConditionsNote?: string;
-    sourceDocIds?: string[];
-    csvParamsOverride?: Partial<CsvParameters>;
-    txtParamsOverride?: Partial<TxtParameters>;
-    xmlParamsOverride?: Partial<XmlParameters>;
-    pdfParamsOverride?: Partial<PdfParameters>;
-    versionHistory?: ConfiguredOutput['versionHistory'];
-    baseDraft?: ConfiguredOutput;
-  } | null>(null);
+  const [appliedAiMeta, setAppliedAiMeta] = useState<WizardAppliedAiMeta | null>(null);
 
   const selectedOutputType = useMemo(
     () => outputTypes.find((t) => t.id === outputTypeId) || outputTypes[0],
@@ -274,14 +298,45 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     return preview.fields;
   };
 
-  // Initialize fresh state whenever the modal opens
+  // Initialize fresh state or hydrate resumed session whenever the modal opens
   useEffect(() => {
     if (!isOpen) return;
+    setPendingStepGuard(null);
+    setNameError('');
+    setShowManualStarterOverride(false);
+    setFormatSearch('');
+
+    if (resumeSession) {
+      setStep(resumeSession.returnStep);
+      setCreationMode(resumeSession.creationMode);
+      setDraftOutputId(resumeSession.draftOutputId);
+      setName(resumeSession.name);
+      setOutputTypeId(resumeSession.outputTypeId);
+      setJurisdiction(resumeSession.jurisdiction);
+      setCountryRegionTab('ALL');
+      setRegulatorSelect(resumeSession.regulatorSelect);
+      setCustomRegulatorName(resumeSession.customRegulatorName);
+      setStarterMode(resumeSession.starterMode);
+      setStructureOrigin(resumeSession.structureOrigin);
+      setAnnexZeroFieldsDetected(resumeSession.annexZeroFieldsDetected);
+      setFields(resumeSession.fields);
+      setFormatSettings(resumeSession.formatSettings);
+      setFormatSelections(resumeSession.formatSelections);
+      setAppliedInterpretation(resumeSession.appliedInterpretation);
+      setAppliedAiMeta(resumeSession.appliedAiMeta);
+      setTotaliaState(resumeSession.totaliaState || createEmptyTotaliaPackageState());
+      setShowAnnexImporter(
+        resumeSession.creationMode === 'totalia' && !resumeSession.appliedInterpretation
+      );
+      return;
+    }
+
     const defaultType = outputTypes[0];
     const initialCountryRegs = resolveRegulatorsForCountry('Colombia', receivingOrganisms);
     setStep(1);
+    setCreationMode('totalia');
+    setDraftOutputId(undefined);
     setName('Reporte Regulatorio de Cartera');
-    setNameError('');
     setOutputTypeId(defaultType?.id || 'TYPE-CSV-01');
     setJurisdiction('Colombia');
     setCountryRegionTab('ALL');
@@ -289,15 +344,12 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     setCustomRegulatorName('');
     setStarterMode('five');
     setStructureOrigin('template');
-    setShowManualStarterOverride(false);
     setAnnexZeroFieldsDetected(false);
-    setQuickLabel('');
-    setQuickDataType('Texto');
-    setQuickRequired(true);
+    setFormatSettings(getDefaultWizardFormatSettings(defaultType));
     setFormatSelections([]);
-    setFormatSearch('');
     setFormatScopeFilter('organism');
-    setShowAnnexImporter(false);
+    setShowAnnexImporter(true);
+    setTotaliaState(createEmptyTotaliaPackageState());
     setAppliedInterpretation(null);
     setAppliedAiMeta(null);
     if (defaultType) {
@@ -313,7 +365,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         }).fields
       );
     }
-  }, [isOpen]);
+  }, [isOpen, resumeSession]);
 
   const autoCode = useMemo(() => {
     if (
@@ -342,6 +394,59 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     });
   }, [autoCode, selectedOutputType, globalEntity, globalPeriod, appliedAiMeta?.composition?.fileNamePattern]);
 
+  const buildFormatOverrides = (
+    family: TechnicalFamily,
+    baseCsv?: Partial<CsvParameters>,
+    baseTxt?: Partial<TxtParameters>
+  ): {
+    compositionPatch: Partial<ConfiguredOutput['composition']>;
+    csvParamsOverride?: Partial<CsvParameters>;
+    txtParamsOverride?: Partial<TxtParameters>;
+  } => {
+    const isDelimitedFamily = family === 'CSV' || family === 'TXT';
+    const resolvedDelimiter: ConfiguredOutput['composition']['delimiter'] = isDelimitedFamily
+      ? formatSettings.delimiter
+      : 'N/A';
+
+    const compositionPatch: Partial<ConfiguredOutput['composition']> = {
+      delimiter: resolvedDelimiter,
+      decimalSeparator: formatSettings.decimalSeparator,
+      includeHeader: formatSettings.includeHeader,
+      encoding: formatSettings.encoding,
+    };
+
+    const csvParamsOverride: Partial<CsvParameters> | undefined =
+      family === 'CSV'
+        ? {
+            ...(baseCsv || {}),
+            delimiter:
+              formatSettings.delimiter === 'Ancho fijo'
+                ? ';'
+                : formatSettings.delimiter,
+            decimalSeparator: formatSettings.decimalSeparator,
+            includeHeader: formatSettings.includeHeader,
+            quoteChar: formatSettings.quoteChar,
+            lineEnding: formatSettings.lineEnding,
+            bom: formatSettings.encoding === 'UTF-8 con BOM',
+          }
+        : baseCsv;
+
+    const txtParamsOverride: Partial<TxtParameters> | undefined =
+      family === 'TXT'
+        ? {
+            ...(baseTxt || {}),
+            mode:
+              formatSettings.delimiter === 'Ancho fijo'
+                ? 'Ancho fijo'
+                : 'Delimitado',
+            hasHeaderRecord: formatSettings.includeHeader,
+            lineEnding: formatSettings.lineEnding,
+          }
+        : baseTxt;
+
+    return { compositionPatch, csvParamsOverride, txtParamsOverride };
+  };
+
   // Draft snapshot used exclusively for real-time validation in Step 3
   const livePreviewOutput = useMemo<ConfiguredOutput | undefined>(() => {
     if (!selectedOutputType) return undefined;
@@ -359,25 +464,32 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       defaultContractId,
       defaultChannelId,
     });
-    if (!appliedAiMeta) return base;
+    const { compositionPatch, csvParamsOverride, txtParamsOverride } =
+      buildFormatOverrides(
+        selectedOutputType.family,
+        appliedAiMeta?.csvParamsOverride ?? base.csvParamsOverride,
+        appliedAiMeta?.txtParamsOverride ?? base.txtParamsOverride
+      );
+
     return {
       ...base,
-      purpose: appliedAiMeta.purpose || base.purpose,
-      description: appliedAiMeta.description || base.description,
+      purpose: appliedAiMeta?.purpose || base.purpose,
+      description: appliedAiMeta?.description || base.description,
       sections:
-        appliedAiMeta.sections && appliedAiMeta.sections.length > 0
+        appliedAiMeta?.sections && appliedAiMeta.sections.length > 0
           ? appliedAiMeta.sections
           : base.sections,
       composition: {
         ...base.composition,
-        ...(appliedAiMeta.composition || {}),
+        ...(appliedAiMeta?.composition || {}),
+        ...compositionPatch,
       },
-      sourceDocIds: appliedAiMeta.sourceDocIds ?? base.sourceDocIds,
-      csvParamsOverride: appliedAiMeta.csvParamsOverride ?? base.csvParamsOverride,
-      txtParamsOverride: appliedAiMeta.txtParamsOverride ?? base.txtParamsOverride,
-      xmlParamsOverride: appliedAiMeta.xmlParamsOverride ?? base.xmlParamsOverride,
-      pdfParamsOverride: appliedAiMeta.pdfParamsOverride ?? base.pdfParamsOverride,
-      validationRules: appliedAiMeta.validationRules ?? base.validationRules,
+      sourceDocIds: appliedAiMeta?.sourceDocIds ?? base.sourceDocIds,
+      csvParamsOverride,
+      txtParamsOverride,
+      xmlParamsOverride: appliedAiMeta?.xmlParamsOverride ?? base.xmlParamsOverride,
+      pdfParamsOverride: appliedAiMeta?.pdfParamsOverride ?? base.pdfParamsOverride,
+      validationRules: appliedAiMeta?.validationRules ?? base.validationRules,
     };
   }, [
     name,
@@ -393,7 +505,49 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     defaultContractId,
     defaultChannelId,
     appliedAiMeta,
+    formatSettings,
   ]);
+
+  const step4PreviewSnippet = useMemo(() => {
+    if (!selectedOutputType || fields.length === 0) return null;
+    return buildWizardLiveOutputPreview({
+      fields,
+      family: selectedOutputType.family,
+      settings: formatSettings,
+      sampleRowCount: 4,
+    });
+  }, [fields, selectedOutputType, formatSettings]);
+
+  const wizardGuidance = useMemo(
+    () =>
+      computeWizardGuidance({
+        step,
+        name,
+        family: selectedOutputType?.family || 'CSV',
+        isCustomRegulatorMode: regulatorSelect === CUSTOM_REGULATOR_SENTINEL,
+        customRegulatorName,
+        isCustomNoRegulator,
+        hasAppliedAnnex: Boolean(appliedInterpretation),
+        structureOrigin,
+        fields,
+        formatSettings,
+        selectedFormatCount: formatSelections.length,
+        uninterpretedAnnexCount: appliedInterpretation?.uninterpretedItems.length || 0,
+      }),
+    [
+      step,
+      name,
+      selectedOutputType?.family,
+      regulatorSelect,
+      customRegulatorName,
+      isCustomNoRegulator,
+      appliedInterpretation,
+      structureOrigin,
+      fields,
+      formatSettings,
+      formatSelections.length,
+    ]
+  );
 
   // Candidate formats shown in Step 3
   const candidateFormats = useMemo(() => {
@@ -568,7 +722,14 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
 
   const handleSelectOutputType = (nextType: OutputType) => {
     setOutputTypeId(nextType.id);
+    setFormatSettings(getDefaultWizardFormatSettings(nextType));
     setFields((prev) => preserveOrRecalculateFields(prev, nextType.family));
+  };
+
+  const handleChangeFormatSettings = (
+    patch: Partial<WizardOutputFormatSettings>
+  ) => {
+    setFormatSettings((prev) => ({ ...prev, ...patch }));
   };
 
   const handleStarterModeChange = (nextMode: 'single' | 'five' | 'empty') => {
@@ -583,32 +744,29 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     }
   };
 
-  const handleQuickAddField = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
+  const handleQuickAddField = (params: {
+    label: string;
+    dataType: StructureField['dataType'];
+    required: boolean;
+  }) => {
     if (!selectedOutputType) return;
-    const labelToUse = quickLabel.trim() || `Campo ${fields.length + 1}`;
+    const labelToUse = params.label.trim() || `Campo ${fields.length + 1}`;
     const newField = buildSmartStructureField({
       label: labelToUse,
-      dataType: quickDataType,
+      dataType: params.dataType,
       family: selectedOutputType.family,
       existingFields: fields,
       sourceContractId: defaultContractId,
-      required: quickRequired,
+      required: params.required,
     });
     setFields((prev) =>
       preserveOrRecalculateFields([...prev, newField], selectedOutputType.family)
     );
-    setQuickLabel('');
   };
 
   const handleUpdateModalField = (
     fieldId: string,
-    patch: {
-      label?: string;
-      dataType?: StructureField['dataType'];
-      length?: number;
-      required?: boolean;
-    }
+    patch: WizardFieldUpdatePatch
   ) => {
     if (!selectedOutputType) return;
     setFields((prev) => {
@@ -623,10 +781,13 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
               f.technicalName === prevAuto ||
               f.technicalName.startsWith(`${prevAuto}_`));
           next.label = patch.label;
-          if (isAutoTech && patch.label.trim().length > 0) {
+          if (isAutoTech && patch.label.trim().length > 0 && typeof patch.technicalName !== 'string') {
             const others = prev.filter((o) => o.id !== f.id).map((o) => o.technicalName);
             next.technicalName = buildAutoTechnicalName(patch.label, others);
           }
+        }
+        if (typeof patch.technicalName === 'string') {
+          next.technicalName = patch.technicalName.replace(/\s+/g, '_');
         }
         if (patch.dataType && patch.dataType !== f.dataType) {
           const smart = getSmartFieldDefaults(patch.dataType, selectedOutputType.family);
@@ -647,23 +808,70 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
           next.required = patch.required;
           next.nullable = !patch.required;
         }
+        if (typeof patch.formatMask === 'string') {
+          next.formatMask = patch.formatMask;
+        }
+        if (typeof patch.scale === 'number') {
+          next.scale = Math.max(0, Math.min(4, patch.scale));
+        }
+        if (patch.alignment) {
+          next.alignment = patch.alignment;
+        }
+        if (patch.paddingChar) {
+          next.paddingChar = patch.paddingChar;
+        }
+        if (typeof patch.defaultValue === 'string') {
+          next.defaultValue = patch.defaultValue;
+        }
         return next;
       });
       return preserveOrRecalculateFields(updated, selectedOutputType.family);
     });
   };
 
-  const handleMoveModalField = (index: number, direction: 'up' | 'down') => {
+  const handleGuidanceAction = (
+    actionKey: WizardGuidanceActionKey,
+    targetFieldId?: string
+  ) => {
+    if (actionKey === 'focus-name') {
+      setStep(1);
+      window.setTimeout(() => {
+        nameInputRef.current?.focus();
+        nameInputRef.current?.select();
+      }, 40);
+    } else if (actionKey === 'focus-custom-regulator') {
+      setStep(1);
+      window.setTimeout(() => customRegulatorInputRef.current?.focus(), 40);
+    } else if (actionKey === 'open-annex-importer') {
+      setStep(1);
+      setCreationMode('totalia');
+      setShowAnnexImporter(true);
+    } else if (actionKey === 'fix-comma-conflict') {
+      handleChangeFormatSettings({ delimiter: ';' });
+    } else if (actionKey === 'focus-first-missing-date-mask' && targetFieldId) {
+      setRequestedFormatFieldId(targetFieldId);
+    } else if (actionKey === 'load-standard-template') {
+      handleStarterModeChange('five');
+    } else if (actionKey === 'go-step-1') {
+      setStep(1);
+    } else if (actionKey === 'go-step-2') {
+      if (validateBeforeAdvance()) setStep(2);
+    } else if (actionKey === 'go-step-3') {
+      if (validateBeforeAdvance()) setStep(3);
+    }
+  };
+
+  const handleReorderModalFields = (fromIndex: number, toIndex: number) => {
     if (!selectedOutputType) return;
-    const targetIdx = direction === 'up' ? index - 1 : index + 1;
-    if (targetIdx < 0 || targetIdx >= fields.length) return;
-    setFields((prev) => {
-      const copy = [...prev];
-      const temp = copy[index];
-      copy[index] = copy[targetIdx];
-      copy[targetIdx] = temp;
-      return preserveOrRecalculateFields(copy, selectedOutputType.family);
-    });
+    setFields((prev) =>
+      reorderWizardFields(prev, fromIndex, toIndex, {
+        family: selectedOutputType.family,
+        delimiter: formatSettings.delimiter,
+        preserveExplicitPositions:
+          structureOrigin === 'annex' &&
+          formatSettings.delimiter !== 'Ancho fijo',
+      })
+    );
   };
 
   const handleDeleteModalField = (fieldId: string) => {
@@ -814,6 +1022,8 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     const outTypeForCompat =
       outputTypes.find((t) => t.id === applied.matchedOutputTypeId) || selectedOutputType;
 
+    setFormatSettings(extractFormatSettingsFromDraft(applied.draft, outTypeForCompat));
+
     if (applied.matchedFormats.length > 0) {
       const autoSelections: WizardFormatSelection[] = applied.matchedFormats
         .slice(0, 2)
@@ -841,6 +1051,8 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       setFormatScopeFilter('country');
     }
 
+    setPendingStepGuard(null);
+    setCreationMode('totalia');
     setShowAnnexImporter(false);
     // Advance directly to Step 2 so the user immediately reviews the real interpreted structure
     setStep(2);
@@ -848,6 +1060,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
 
   const buildFinalDraft = (): ConfiguredOutput => {
     const today = new Date().toISOString().slice(0, 10);
+    const activeFamily = selectedOutputType?.family || 'CSV';
 
     // Path A: Structure originated directly from TOTALiA® normative annex interpretation.
     // Build directly from the normalized interpreted draft so NO generic template can ever
@@ -858,9 +1071,16 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         selectedOutputType?.extension.replace(/^\./, '').toLowerCase() ||
         interpretedBase.composition.extension ||
         'csv';
+      const { compositionPatch, csvParamsOverride, txtParamsOverride } =
+        buildFormatOverrides(
+          activeFamily,
+          appliedAiMeta.csvParamsOverride ?? interpretedBase.csvParamsOverride,
+          appliedAiMeta.txtParamsOverride ?? interpretedBase.txtParamsOverride
+        );
+
       const resolvedDraft: ConfiguredOutput = {
         ...interpretedBase,
-        id: `OUT-${Date.now().toString(36).toUpperCase()}`,
+        id: draftOutputId || `OUT-${Date.now().toString(36).toUpperCase()}`,
         code: autoCode,
         name: name.trim() || interpretedBase.name || 'Nueva Salida Regulatoria',
         purpose: appliedAiMeta.purpose || interpretedBase.purpose,
@@ -881,6 +1101,7 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         composition: {
           ...interpretedBase.composition,
           ...(appliedAiMeta.composition || {}),
+          ...compositionPatch,
           extension: ext,
         },
         defaultDeliveryChannelId:
@@ -890,8 +1111,8 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         encryptionPolicy: appliedAiMeta.encryptionPolicy || interpretedBase.encryptionPolicy,
         deliveryConditionsNote:
           appliedAiMeta.deliveryConditionsNote ?? interpretedBase.deliveryConditionsNote,
-        csvParamsOverride: appliedAiMeta.csvParamsOverride ?? interpretedBase.csvParamsOverride,
-        txtParamsOverride: appliedAiMeta.txtParamsOverride ?? interpretedBase.txtParamsOverride,
+        csvParamsOverride,
+        txtParamsOverride,
         xmlParamsOverride: appliedAiMeta.xmlParamsOverride ?? interpretedBase.xmlParamsOverride,
         pdfParamsOverride: appliedAiMeta.pdfParamsOverride ?? interpretedBase.pdfParamsOverride,
         versionHistory: appliedAiMeta.versionHistory ?? interpretedBase.versionHistory,
@@ -916,36 +1137,105 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
       nowDate: today,
       nowDateTime: `${today} 09:00`,
     });
-    if (!appliedAiMeta) return base;
+
+    const { compositionPatch, csvParamsOverride, txtParamsOverride } =
+      buildFormatOverrides(
+        activeFamily,
+        appliedAiMeta?.csvParamsOverride ?? base.csvParamsOverride,
+        appliedAiMeta?.txtParamsOverride ?? base.txtParamsOverride
+      );
+
     const merged: ConfiguredOutput = {
       ...base,
-      purpose: appliedAiMeta.purpose || base.purpose,
-      description: appliedAiMeta.description || base.description,
+      id: draftOutputId || base.id,
+      purpose: appliedAiMeta?.purpose || base.purpose,
+      description: appliedAiMeta?.description || base.description,
       sections:
-        appliedAiMeta.sections && appliedAiMeta.sections.length > 0
+        appliedAiMeta?.sections && appliedAiMeta.sections.length > 0
           ? appliedAiMeta.sections
           : base.sections,
       composition: {
         ...base.composition,
-        ...(appliedAiMeta.composition || {}),
+        ...(appliedAiMeta?.composition || {}),
+        ...compositionPatch,
       },
       defaultDeliveryChannelId:
-        appliedAiMeta.defaultDeliveryChannelId || base.defaultDeliveryChannelId,
+        appliedAiMeta?.defaultDeliveryChannelId || base.defaultDeliveryChannelId,
       signatureServiceRef:
-        appliedAiMeta.signatureServiceRef || base.signatureServiceRef,
-      encryptionPolicy: appliedAiMeta.encryptionPolicy || base.encryptionPolicy,
+        appliedAiMeta?.signatureServiceRef || base.signatureServiceRef,
+      encryptionPolicy: appliedAiMeta?.encryptionPolicy || base.encryptionPolicy,
       deliveryConditionsNote:
-        appliedAiMeta.deliveryConditionsNote ?? base.deliveryConditionsNote,
-      sourceDocIds: appliedAiMeta.sourceDocIds ?? base.sourceDocIds,
-      csvParamsOverride: appliedAiMeta.csvParamsOverride ?? base.csvParamsOverride,
-      txtParamsOverride: appliedAiMeta.txtParamsOverride ?? base.txtParamsOverride,
-      xmlParamsOverride: appliedAiMeta.xmlParamsOverride ?? base.xmlParamsOverride,
-      pdfParamsOverride: appliedAiMeta.pdfParamsOverride ?? base.pdfParamsOverride,
-      validationRules: appliedAiMeta.validationRules ?? base.validationRules,
-      versionHistory: appliedAiMeta.versionHistory ?? base.versionHistory,
+        appliedAiMeta?.deliveryConditionsNote ?? base.deliveryConditionsNote,
+      sourceDocIds: appliedAiMeta?.sourceDocIds ?? base.sourceDocIds,
+      csvParamsOverride,
+      txtParamsOverride,
+      xmlParamsOverride: appliedAiMeta?.xmlParamsOverride ?? base.xmlParamsOverride,
+      pdfParamsOverride: appliedAiMeta?.pdfParamsOverride ?? base.pdfParamsOverride,
+      validationRules: appliedAiMeta?.validationRules ?? base.validationRules,
+      versionHistory: appliedAiMeta?.versionHistory ?? base.versionHistory,
     };
     merged.fingerprint = computeCanonicalOutputFingerprint(merged);
     return merged;
+  };
+
+  const hasLoadedTotaliaInputs =
+    totaliaState.attachedDocs.length > 0 || totaliaState.userNotes.trim().length > 0;
+  const hasUnappliedTotaliaResult = Boolean(
+    totaliaState.interpretation && totaliaState.interpretation !== appliedInterpretation
+  );
+  const hasUnanalyzedTotaliaInputs = Boolean(
+    hasLoadedTotaliaInputs && !totaliaState.interpretation && !appliedInterpretation
+  );
+
+  const buildSessionSnapshot = (returnStepOverride?: 1 | 2 | 3 | 4): WizardSessionSnapshot => ({
+    draftOutputId,
+    returnStep: returnStepOverride ?? step,
+    creationMode,
+    name,
+    outputTypeId,
+    jurisdiction,
+    regulatorSelect,
+    customRegulatorName,
+    starterMode,
+    structureOrigin,
+    annexZeroFieldsDetected,
+    fields,
+    formatSettings,
+    formatSelections,
+    appliedInterpretation,
+    appliedAiMeta,
+    totaliaState,
+  });
+
+  const handleApplyPendingTotaliaAndAdvance = () => {
+    const interp = totaliaState.interpretation;
+    if (!interp) return;
+    const applied = buildConfiguredOutputFromInterpretation({
+      interpretation: interp,
+      outputTypes,
+      regulatoryFormats,
+      existingCodes,
+      responsibleUser,
+      defaultContractId,
+      defaultChannelId,
+      fallbackJurisdiction: jurisdiction,
+      fallbackRegulator: effectiveRegulator,
+      deliveryChannels,
+      selection: {
+        acceptedFieldIndices:
+          totaliaState.acceptedFieldIndices.length > 0
+            ? totaliaState.acceptedFieldIndices
+            : undefined,
+        acceptedValidationIndices:
+          totaliaState.acceptedValidationIndices.length > 0
+            ? totaliaState.acceptedValidationIndices
+            : undefined,
+        fieldOverrides: totaliaState.fieldOverrides,
+        validationOverrides: totaliaState.validationOverrides,
+        applyDeliveryRequirements: totaliaState.applyDeliveryRequirements,
+      },
+    });
+    handleApplyAnnexInterpretation(interp, applied);
   };
 
   const validateBeforeAdvance = (): boolean => {
@@ -958,47 +1248,84 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
     return true;
   };
 
-  const handleGoNext = () => {
+  const navigateToWizardStep = (targetStep: 1 | 2 | 3 | 4) => {
+    if (targetStep === 1) {
+      setPendingStepGuard(null);
+      setStep(1);
+      return;
+    }
+    if (step === 1 && creationMode === 'totalia') {
+      if (hasUnappliedTotaliaResult) {
+        setPendingStepGuard({ kind: 'unapplied', targetStep });
+        return;
+      }
+      if (hasUnanalyzedTotaliaInputs) {
+        setPendingStepGuard({ kind: 'unanalyzed', targetStep });
+        return;
+      }
+    }
     if (!validateBeforeAdvance()) return;
-    setStep((prev) => (prev < 4 ? ((prev + 1) as 1 | 2 | 3 | 4) : prev));
+    setPendingStepGuard(null);
+    setStep(targetStep);
+  };
+
+  const handleGoNext = () => {
+    const nextStep = (step < 4 ? step + 1 : 4) as 1 | 2 | 3 | 4;
+    navigateToWizardStep(nextStep);
   };
 
   const handleGoPrev = () => {
+    setPendingStepGuard(null);
     setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : prev));
   };
 
   const handleOpenAdvancedOptions = () => {
     if (!validateBeforeAdvance()) return;
     const created = buildFinalDraft();
+    setDraftOutputId(created.id);
+    if (onOpenAdvancedOptions) {
+      onOpenAdvancedOptions(created, buildSessionSnapshot(step), 2);
+      return;
+    }
     onCreateOutput(created, formatSelections, true);
   };
 
   const handleFinishCreate = () => {
     if (!validateBeforeAdvance()) return;
     const created = buildFinalDraft();
-    // When created directly from a TOTALiA®-interpreted normative annex, open directly into
-    // the Visual Diagrammer (Step 2) so the user immediately works on the real interpreted structure.
     onCreateOutput(created, formatSelections, structureOrigin === 'annex');
   };
 
-  const totalTxtLength = fields.reduce((acc, f) => acc + Math.max(1, f.length || 1), 0);
-
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="simplified-wizard-title"
     >
-      <div className="bg-white border border-slate-200 rounded-lg shadow-2xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden">
-        {/* Top Enterprise Header */}
-        <div className="px-6 py-4 bg-[#0F1F38] text-white flex items-center justify-between gap-4 shrink-0">
+      <div
+        className={`bg-white border border-slate-200 rounded-lg shadow-2xl w-full max-h-[92vh] flex flex-col overflow-hidden transition-[max-width] duration-200 ${
+          step === 2 ? 'max-w-[94vw] xl:max-w-[1360px]' : 'max-w-6xl'
+        }`}
+      >
+        {/* Top Enterprise Header — Sober Institutional Chrome */}
+        <div className="px-6 py-3.5 bg-[#0F1F38] text-white flex items-center justify-between gap-4 shrink-0 border-b border-slate-800">
           <div className="min-w-0">
-            <h2 id="simplified-wizard-title" className="text-base font-bold tracking-tight">
-              Asistente de creación de salidas
-            </h2>
-            <p className="text-xs text-slate-300 mt-0.5">
-              Configure lo esencial, defina su entidad o formato personalizado y vincule uno o más formatos de destino.
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+              <h2 id="simplified-wizard-title" className="text-sm sm:text-base font-bold tracking-tight">
+                Asistente de configuración de salidas
+              </h2>
+              <span className="text-slate-400 text-xs hidden sm:inline">·</span>
+              <span className="text-[11px] font-mono text-slate-300 tabular-nums hidden sm:inline">
+                {creationMode === 'totalia' && !appliedInterpretation
+                  ? 'Pendiente de interpretación normativa'
+                  : `${autoCode} · ${selectedOutputType?.family} · ${jurisdiction}`}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-300 mt-0.5">
+              {creationMode === 'totalia' && !appliedInterpretation
+                ? 'Cargue los anexos normativos para que TOTALiA® proponga el tipo de salida y estructura conciliada.'
+                : 'Defina la identidad, organice visualmente las columnas según el anexo técnico y vincule los formatos de destino.'}
             </p>
           </div>
 
@@ -1015,38 +1342,37 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         {/* Clean 4-Step Horizontal Progress Navigation */}
         <nav
           aria-label="Pasos del asistente"
-          className="bg-slate-50 border-b border-slate-200 px-6 grid grid-cols-2 sm:grid-cols-4 shrink-0"
+          className="bg-white border-b border-slate-200 px-6 grid grid-cols-2 sm:grid-cols-4 shrink-0"
         >
           {WIZARD_STEPS.map((s) => {
             const isActive = step === s.id;
             const isCompleted = step > s.id;
+            const warningCount = wizardGuidance.stepBadges[s.id] || 0;
             return (
               <button
                 key={s.id}
                 type="button"
-                onClick={() => {
-                  if (s.id === 1 || validateBeforeAdvance()) {
-                    setStep(s.id);
-                  }
-                }}
-                className={`py-3 px-2 flex items-center gap-2.5 text-left border-b-2 transition-colors cursor-pointer ${
+                onClick={() => navigateToWizardStep(s.id)}
+                className={`py-2.5 px-2 flex items-center gap-2.5 text-left border-b-2 transition-colors cursor-pointer ${
                   isActive
-                    ? 'border-[#1E4E8C] text-[#0F1F38]'
+                    ? 'border-[#0F1F38] text-[#0F1F38]'
                     : isCompleted
                     ? 'border-transparent text-slate-700 hover:text-slate-900'
                     : 'border-transparent text-slate-500 hover:text-slate-700'
                 }`}
               >
                 <span
-                  className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold tabular-nums shrink-0 ${
-                    isActive
-                      ? 'bg-[#1E4E8C] text-white'
+                  className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-mono font-bold tabular-nums shrink-0 ${
+                    warningCount > 0 && !isActive
+                      ? 'bg-amber-600 text-white'
+                      : isActive
+                      ? 'bg-[#0F1F38] text-white'
                       : isCompleted
                       ? 'bg-emerald-600 text-white'
-                      : 'bg-slate-200 text-slate-700'
+                      : 'bg-slate-100 border border-slate-300 text-slate-600'
                   }`}
                 >
-                  {isCompleted ? <Check className="w-3.5 h-3.5" /> : s.id}
+                  {warningCount > 0 && !isActive ? '!' : isCompleted ? <Check className="w-3 h-3" /> : s.id}
                 </span>
                 <div className="min-w-0">
                   <div
@@ -1057,7 +1383,9 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                     {s.label}
                   </div>
                   <div className="text-[11px] text-slate-500 truncate hidden md:block">
-                    {s.id === 3 && formatSelections.length > 0
+                    {warningCount > 0
+                      ? `${warningCount} pendiente(s) por revisar`
+                      : s.id === 3 && formatSelections.length > 0
                       ? `${formatSelections.length} seleccionado(s)`
                       : s.detail}
                   </div>
@@ -1068,38 +1396,158 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
         </nav>
 
         {/* Scrollable Content Area */}
-        <div className="p-6 overflow-y-auto flex-1 space-y-6 text-xs">
+        <div className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-5 text-xs bg-[#F8FAFC]/50">
           {/* STEP 1: DEFINICIÓN INICIAL */}
           {step === 1 && (
-            <div className="space-y-5">
-              {/* TOTALiA® Normative Annex Importer Banner / Expandable Panel */}
-              <div className="border border-blue-200 rounded-md bg-blue-50/45 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-md bg-[#0F1F38] flex items-center justify-center shrink-0 p-1">
-                    <TotalReportLogo className="w-7 h-7 object-contain" alt="Logo TOTALiA®" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-[#0F1F38]">
-                      ¿Tiene un anexo normativo o circular técnica? Importe con TOTALiA®
-                    </div>
-                    <p className="text-[11px] text-slate-600 mt-0.5">
-                      Cargue PDF, Word (.docx/.doc), Excel (.xlsx/.xls) o imágenes para prellenar estructura, validaciones e informar lo pendiente.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAnnexImporter((prev) => !prev)}
-                  className="px-3.5 py-2 rounded-md bg-[#1E4E8C] hover:bg-[#163A69] text-white font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            <div className="space-y-4 max-w-4xl mx-auto">
+              {/* Clean 2-Mode Selector: TOTALiA® Normative Import vs. Manual Configuration */}
+              <div className="bg-white border border-slate-200 rounded-md p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div
+                  role="tablist"
+                  aria-label="Modo de inicio del asistente"
+                  className="grid grid-cols-2 gap-1.5 flex-1 sm:max-w-lg"
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>{showAnnexImporter ? 'Ocultar importador' : 'Importar anexo normativo'}</span>
-                </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="wizard-mode-totalia"
+                    aria-selected={creationMode === 'totalia'}
+                    onClick={() => {
+                      setCreationMode('totalia');
+                      setPendingStepGuard(null);
+                      if (!appliedInterpretation) setShowAnnexImporter(true);
+                    }}
+                    className={`px-3 py-2 rounded text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                      creationMode === 'totalia'
+                        ? 'bg-[#0F1F38] text-white'
+                        : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <TotalReportLogo className="w-4 h-4 object-contain shrink-0" alt="TOTALiA®" />
+                    <span className="truncate">Con anexo normativo (TOTALiA®)</span>
+                    {totaliaState.attachedDocs.length > 0 && (
+                      <span
+                        className={`font-mono text-[10px] px-1.5 py-0.2 rounded tabular-nums ${
+                          creationMode === 'totalia'
+                            ? 'bg-white/20 text-white'
+                            : 'bg-blue-100 text-[#1E4E8C]'
+                        }`}
+                      >
+                        {totaliaState.attachedDocs.length}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="wizard-mode-manual"
+                    aria-selected={creationMode === 'manual'}
+                    onClick={() => {
+                      setCreationMode('manual');
+                      setPendingStepGuard(null);
+                      setShowAnnexImporter(false);
+                    }}
+                    className={`px-3 py-2 rounded text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                      creationMode === 'manual'
+                        ? 'bg-[#0F1F38] text-white'
+                        : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <Sliders className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Configuración manual</span>
+                  </button>
+                </div>
+
+                {creationMode === 'totalia' && appliedInterpretation && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAnnexImporter((prev) => !prev)}
+                    className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#1E4E8C]" />
+                    <span>{showAnnexImporter ? 'Ocultar insumos' : 'Ver / re-analizar insumos'}</span>
+                  </button>
+                )}
               </div>
 
-              {showAnnexImporter && (
+              {/* Unanalyzed / Unapplied TOTALiA® Guard when clicking Siguiente */}
+              {pendingStepGuard && (
+                <div
+                  role="alert"
+                  data-testid="wizard-unanalyzed-guard"
+                  className="rounded-md border border-amber-300 bg-amber-50/90 p-3.5 space-y-2.5 text-xs text-amber-950"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="font-bold">
+                        {pendingStepGuard.kind === 'unapplied'
+                          ? 'La interpretación de TOTALiA® está lista pero aún no se ha aplicado'
+                          : `Tiene ${
+                              totaliaState.attachedDocs.length > 0
+                                ? `${totaliaState.attachedDocs.length} documento(s) cargado(s)`
+                                : 'especificaciones escritas'
+                            } en TOTALiA® sin analizar`}
+                      </div>
+                      <p className="text-[11px] text-amber-900">
+                        {pendingStepGuard.kind === 'unapplied'
+                          ? 'Aplique la estructura interpretada para que el Paso 2 refleje exactamente los campos, formato y separador del anexo.'
+                          : 'Sus insumos cargados se conservarán sin perderse, pero si avanza antes de analizar, el Paso 2 aún no reflejará la estructura normativa.'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                    {pendingStepGuard.kind === 'unapplied' ? (
+                      <button
+                        type="button"
+                        data-testid="wizard-guard-apply-now"
+                        onClick={handleApplyPendingTotaliaAndAdvance}
+                        className="px-3 py-1.5 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white font-semibold cursor-pointer"
+                      >
+                        Aplicar estructura interpretada y continuar
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="wizard-guard-analyze-now"
+                        onClick={() => {
+                          setPendingStepGuard(null);
+                          setShowAnnexImporter(true);
+                          setExternalAnalyzeTrigger((n) => n + 1);
+                        }}
+                        className="px-3 py-1.5 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white font-semibold cursor-pointer"
+                      >
+                        Analizar con TOTALiA® ahora
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="wizard-guard-continue-anyway"
+                      onClick={() => {
+                        const target = pendingStepGuard.targetStep;
+                        setPendingStepGuard(null);
+                        if (validateBeforeAdvance()) {
+                          setStep(target);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded border border-amber-400 bg-white hover:bg-amber-100/70 text-amber-950 font-semibold cursor-pointer"
+                    >
+                      {pendingStepGuard.kind === 'unapplied'
+                        ? 'Continuar sin aplicar'
+                        : 'Continuar sin analizar (conservar archivos)'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* TOTALiA® Importer Panel (persisted state survives step switches & Opciones Avanzadas) */}
+              {creationMode === 'totalia' && (showAnnexImporter || !appliedInterpretation) && (
                 <NormativeAnnexImportPanel
                   compact
+                  persistedState={totaliaState}
+                  onPersistedStateChange={setTotaliaState}
+                  externalAnalyzeTrigger={externalAnalyzeTrigger}
                   outputTypes={outputTypes}
                   regulatoryFormats={regulatoryFormats}
                   existingCodes={existingCodes}
@@ -1141,359 +1589,390 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                       if (created) openOutputInBuilder(created.id, 1);
                     }
                   }}
-                  onClose={() => setShowAnnexImporter(false)}
                 />
               )}
 
+              {/* Compact Summary Banner Once TOTALiA® Has Been Applied */}
               {appliedInterpretation && (
-                <div className="p-3 rounded-md border border-emerald-300 bg-emerald-50/70 text-emerald-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold">
-                        Propuesta de TOTALiA® aplicada desde “{appliedInterpretation.sourceFileName}”:
+                <div className="px-3.5 py-2.5 rounded-md border border-slate-200 bg-white text-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-900">
+                        Conciliado por TOTALiA®:
                       </span>{' '}
-                      {fields.length} campo(s) y {appliedAiMeta?.validationRules?.length || 0} validación(es) cargados.{' '}
-                      {appliedInterpretation.uninterpretedItems.length > 0 ? (
-                        <strong className="text-amber-900">
-                          {appliedInterpretation.uninterpretedItems.length} aspecto(s) requieren revisión manual (visibles en Paso 4).
-                        </strong>
-                      ) : (
-                        'Sin elementos ambiguos reportados.'
-                      )}
+                      <span className="font-mono text-slate-700">
+                        {appliedInterpretation.sourceFileName}
+                      </span>{' '}
+                      · <span className="tabular-nums">{selectedOutputType?.family}</span> ·{' '}
+                      <span className="tabular-nums">{fields.length} campo(s)</span> ·{' '}
+                      <span className="tabular-nums">
+                        {appliedAiMeta?.validationRules?.length || 0} validación(es)
+                      </span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowAnnexImporter(true)}
-                    className="font-semibold text-[#1E4E8C] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Ver detalle del anexo
-                  </button>
+                  <ProcessedStructureExportMenu
+                    label="Exportar estructura"
+                    exportInput={{
+                      outputName: name.trim() || 'Salida Regulatoria',
+                      outputCode: autoCode,
+                      family: selectedOutputType?.family || 'CSV',
+                      jurisdiction,
+                      regulator: effectiveRegulator,
+                      fileNamePattern: appliedAiMeta?.composition?.fileNamePattern,
+                      formatSettings,
+                      fields,
+                      sections: appliedAiMeta?.sections,
+                      validationRules: appliedAiMeta?.validationRules,
+                      interpretation: appliedInterpretation,
+                    }}
+                  />
                 </div>
               )}
 
-              <div>
-                <label
-                  htmlFor="wizard-output-name"
-                  className="block text-xs font-semibold text-slate-800 mb-1.5"
-                >
-                  Nombre funcional de la salida *
-                </label>
-                <input
-                  id="wizard-output-name"
-                  type="text"
-                  value={name}
-                  onChange={(e) => {
-                    setName(e.target.value);
-                    if (nameError && e.target.value.trim()) setNameError('');
-                  }}
-                  placeholder="Ej. Reporte Mensual de Cartera de Crédito"
-                  className={`w-full border rounded-md px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1E4E8C]/20 focus:border-[#1E4E8C] ${
-                    nameError ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300 bg-white'
-                  }`}
-                />
-                {nameError ? (
-                  <p className="mt-1.5 text-xs text-rose-700 font-medium">{nameError}</p>
-                ) : (
-                  <p className="mt-1.5 text-[11px] text-slate-500">
-                    Código asignado automáticamente:{' '}
-                    <span className="font-mono font-semibold text-slate-800">{autoCode}</span> ·
-                    Versión inicial <span className="font-mono tabular-nums">1.0</span> · Estado Borrador
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <div className="flex items-baseline justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-800">
-                    Tipo de archivo de salida *
-                  </span>
-                  <span className="text-[11px] text-slate-500">
-                    Extensión, codificación y delimitador se ajustan automáticamente
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  {(['CSV', 'TXT', 'XML', 'AVRO', 'XBRL', 'PDF', 'XLSX'] as TechnicalFamily[]).map(
-                    (fam) => {
-                      const ot = outputTypes.find((t) => t.family === fam);
-                      if (!ot) return null;
-                      const isSelected = selectedOutputType?.id === ot.id;
-                      return (
-                        <button
-                          key={ot.id}
-                          type="button"
-                          onClick={() => handleSelectOutputType(ot)}
-                          className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
-                            isSelected
-                              ? 'border-[#1E4E8C] bg-blue-50/70 ring-1 ring-[#1E4E8C]'
-                              : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-mono font-bold text-sm text-[#0F1F38]">
-                              {ot.family}
-                            </span>
-                            <span className="font-mono text-[11px] text-slate-500">
-                              .{ot.extension}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-600 mt-1 truncate">
-                            {FAMILY_DESCRIPTIONS[fam]}
-                          </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            {ot.canGenerateRealFileInBrowser
-                              ? 'Descarga directa'
-                              : 'Definición de esquema'}
-                          </div>
-                        </button>
-                      );
-                    }
-                  )}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="wizard-jurisdiction"
-                    className="block text-xs font-semibold text-slate-800 mb-1.5"
-                  >
-                    Jurisdicción / País *
-                  </label>
-                  <SearchableSelector
-                    id="wizard-jurisdiction"
-                    label="Jurisdicción / País"
-                    value={jurisdiction}
-                    displayValue={jurisdiction}
-                    displayMeta={selectedCountryMeta}
-                    searchPlaceholder="Buscar país de América o Europa (o acrónimo)..."
-                    searchAriaLabel="Buscar país de América o Europa"
-                    dropdownDirection="up"
-                    options={countryOptions}
-                    filterTabs={[
-                      { value: 'ALL', label: `Todos (${AMERICAS_AND_EUROPE_COUNTRIES.length + 1})` },
-                      {
-                        value: 'América',
-                        label: `América (${
-                          AMERICAS_AND_EUROPE_COUNTRIES.filter((c) => c.region === 'América').length
-                        })`,
-                      },
-                      {
-                        value: 'Europa',
-                        label: `Europa (${
-                          AMERICAS_AND_EUROPE_COUNTRIES.filter((c) => c.region === 'Europa').length
-                        })`,
-                      },
-                    ]}
-                    activeFilterTab={countryRegionTab}
-                    onFilterTabChange={(t) =>
-                      setCountryRegionTab(t as 'ALL' | 'América' | 'Europa')
-                    }
-                    onSelect={(val) => handleJurisdictionChange(val)}
-                    emptyText="No se encontraron países en América o Europa con ese criterio."
-                  />
-                  <p className="mt-1 text-[11px] text-slate-500">
-                    América y Europa con búsqueda instantánea por país, región o sigla de entidad.
-                  </p>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="wizard-regulator"
-                    className="block text-xs font-semibold text-slate-800 mb-1.5"
-                  >
-                    Entidad reguladora / de control
-                  </label>
-                  <SearchableSelector
-                    id="wizard-regulator"
-                    label="Entidad reguladora / de control"
-                    value={regulatorSelect}
-                    displayValue={regulatorDisplayLabel}
-                    searchPlaceholder="Buscar entidad de control por nombre o sigla..."
-                    searchAriaLabel="Buscar entidad reguladora o de control"
-                    dropdownDirection="up"
-                    pinnedTopOptions={[
-                      {
-                        value: NO_REGULATOR_LABEL,
-                        label: 'Sin entidad reguladora (Salida personalizada / Uso interno)',
-                        meta: 'Formato propio o reporte gerencial sin ente regulador asignado',
-                        keywords: 'sin entidad reguladora salida personalizada interna custom',
-                      },
-                    ]}
-                    options={regulatorOptions}
-                    pinnedBottomOptions={[
-                      {
-                        value: CUSTOM_REGULATOR_SENTINEL,
-                        label: 'Otra entidad supervisora (especificar manualmente)...',
-                        meta: 'Ingresar nombre personalizado de autoridad o receptor',
-                        keywords: 'otra entidad manual especificar',
-                      },
-                    ]}
-                    onSelect={(val) => handleRegulatorSelectChange(val)}
-                    emptyText={`No hay entidades de control coincidentes para ${jurisdiction}.`}
-                  />
-
-                  {regulatorSelect === CUSTOM_REGULATOR_SENTINEL && (
-                    <input
-                      type="text"
-                      aria-label="Nombre de entidad supervisora personalizada"
-                      value={customRegulatorName}
-                      onChange={(e) => setCustomRegulatorName(e.target.value)}
-                      placeholder="Escriba el nombre de la entidad o receptor..."
-                      className="mt-2 w-full border border-slate-300 rounded-md px-3 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C]"
+              {/* Identity, File Type & Jurisdiction Form — Shown ONLY in Manual Mode OR After TOTALiA® Analysis */}
+              {(creationMode === 'manual' || Boolean(appliedInterpretation)) && (
+                <>
+                  {creationMode === 'manual' && (
+                    <WizardGuidanceStrip
+                      items={wizardGuidance.items}
+                      onAction={handleGuidanceAction}
                     />
                   )}
 
-                  <p className="mt-1 text-[11px] text-slate-500">
-                    {isCustomNoRegulator
-                      ? 'Salida personalizada sin ente regulador; la vinculación a formatos en el paso 3 es opcional.'
-                      : `${regulatorsForCountry.length} entidad(es) de control disponibles para ${jurisdiction}.`}
-                  </p>
-                </div>
-              </div>
+                  <div className="bg-white border border-slate-200 rounded-md p-4 space-y-4">
+                    <div>
+                      <div className="flex items-center gap-1.5 mb-1.5">
+                        <label
+                          htmlFor="wizard-output-name"
+                          className="text-xs font-semibold text-slate-800"
+                        >
+                          Nombre funcional de la salida *
+                        </label>
+                        <WizardHelpTooltip
+                          label="Nombre funcional de la salida"
+                          title="Identificación de la salida"
+                          content="Use el nombre oficial del reporte o anexo (ej. «Formato 453 Cartera Mensual»). El código técnico único se genera automáticamente a partir de este nombre."
+                          align="left"
+                        />
+                      </div>
+                      <input
+                        ref={nameInputRef}
+                        id="wizard-output-name"
+                        type="text"
+                        value={name}
+                        onChange={(e) => {
+                          setName(e.target.value);
+                          if (nameError && e.target.value.trim()) setNameError('');
+                        }}
+                        placeholder="Ej. Reporte Mensual de Cartera de Crédito"
+                        className={`w-full border rounded-md px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1E4E8C]/15 focus:border-[#1E4E8C] ${
+                          nameError ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300 bg-white'
+                        }`}
+                      />
+                      {nameError ? (
+                        <p className="mt-1.5 text-xs text-rose-700 font-medium">{nameError}</p>
+                      ) : (
+                        <p className="mt-1.5 text-[11px] text-slate-500">
+                          Código asignado:{' '}
+                          <span className="font-mono font-semibold text-slate-800">{autoCode}</span> ·
+                          Versión <span className="font-mono tabular-nums">1.0</span> · Borrador
+                        </p>
+                      )}
+                    </div>
 
-              {wizardSimilarityReport && wizardSimilarityReport.candidates.length > 0 && (
-                <SimilarOutputsRecommendationPanel
-                  compact
-                  maxVisible={3}
-                  title="Salidas existentes similares antes de crear una nueva definición"
-                  subtitle="Puede reutilizar una configuración existente, asociarla por referencia o derivar una variante controlada en lugar de crear una definición desde cero."
-                  report={wizardSimilarityReport}
-                  onUseExisting={(out) => {
-                    onClose();
-                    openOutputInBuilder(out.id, 1);
-                  }}
-                  onAssociateByReference={(out) => {
-                    onClose();
-                    openAssociationForOutput(out.id);
-                  }}
-                  onDeriveVariant={(out) => {
-                    const autoCode = buildAutoOutputCode(name || `${out.code}-VAR`, existingCodes);
-                    const created = deriveVariantFromOutput(
-                      out.id,
-                      autoCode,
-                      name.trim() || `${out.name} (Variante)`
-                    );
-                    onClose();
-                    if (created) openOutputInBuilder(created.id, 1);
-                  }}
-                  onDuplicateIndependent={(out) => {
-                    const autoCode = buildAutoOutputCode(name || `${out.code}-COPIA`, existingCodes);
-                    const created = duplicateOutputIndependently(
-                      out.id,
-                      autoCode,
-                      name.trim() || `${out.name} (Copia)`
-                    );
-                    onClose();
-                    if (created) openOutputInBuilder(created.id, 1);
-                  }}
-                />
+                    <div className="pt-3 border-t border-slate-100">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-slate-800">
+                            Tipo de archivo según anexo técnico *
+                          </span>
+                          <WizardHelpTooltip
+                            label="Tipo de archivo según anexo técnico"
+                            title="Familia técnica de serialización"
+                            content="Seleccione la familia indicada por el organismo (CSV delimitado, TXT ancho fijo, XML, XLSX, PDF, XBRL o AVRO). También podrá cambiarlo directamente en el Paso 2."
+                            align="left"
+                          />
+                        </div>
+                        <span className="text-[11px] text-slate-500">
+                          Ajustable también en el Paso 2
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {(['CSV', 'TXT', 'XML', 'AVRO', 'XBRL', 'PDF', 'XLSX'] as TechnicalFamily[]).map(
+                          (fam) => {
+                            const ot = outputTypes.find((t) => t.family === fam);
+                            if (!ot) return null;
+                            const isSelected = selectedOutputType?.id === ot.id;
+                            return (
+                              <button
+                                key={ot.id}
+                                type="button"
+                                onClick={() => handleSelectOutputType(ot)}
+                                className={`p-2.5 rounded-md border text-left transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'border-[#0F1F38] bg-slate-50 ring-1 ring-[#0F1F38]'
+                                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-mono font-bold text-xs text-[#0F1F38]">
+                                    {ot.family}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-slate-500">
+                                    .{ot.extension}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-600 mt-1 truncate">
+                                  {FAMILY_DESCRIPTIONS[fam]}
+                                </div>
+                              </button>
+                            );
+                          }
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-md p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <div className="flex items-center gap-1.5 mb-1.5">
+                        <label
+                          htmlFor="wizard-jurisdiction"
+                          className="text-xs font-semibold text-slate-800"
+                        >
+                          Jurisdicción / País *
+                        </label>
+                        <WizardHelpTooltip
+                          label="Jurisdicción o país"
+                          title="Ámbito regulatorio"
+                          content="Filtra las entidades supervisoras y los formatos regulatorios compatibles disponibles en el Paso 3."
+                          align="left"
+                        />
+                      </div>
+                      <SearchableSelector
+                        id="wizard-jurisdiction"
+                        label="Jurisdicción / País"
+                        value={jurisdiction}
+                        displayValue={jurisdiction}
+                        displayMeta={selectedCountryMeta}
+                        searchPlaceholder="Buscar país de América o Europa..."
+                        searchAriaLabel="Buscar país de América o Europa"
+                        dropdownDirection="up"
+                        options={countryOptions}
+                        filterTabs={[
+                          { value: 'ALL', label: `Todos (${AMERICAS_AND_EUROPE_COUNTRIES.length + 1})` },
+                          {
+                            value: 'América',
+                            label: `América (${
+                              AMERICAS_AND_EUROPE_COUNTRIES.filter((c) => c.region === 'América').length
+                            })`,
+                          },
+                          {
+                            value: 'Europa',
+                            label: `Europa (${
+                              AMERICAS_AND_EUROPE_COUNTRIES.filter((c) => c.region === 'Europa').length
+                            })`,
+                          },
+                        ]}
+                        activeFilterTab={countryRegionTab}
+                        onFilterTabChange={(t) =>
+                          setCountryRegionTab(t as 'ALL' | 'América' | 'Europa')
+                        }
+                        onSelect={(val) => handleJurisdictionChange(val)}
+                        emptyText="No se encontraron países en América o Europa con ese criterio."
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center gap-1.5 mb-1.5">
+                        <label
+                          htmlFor="wizard-regulator"
+                          className="text-xs font-semibold text-slate-800"
+                        >
+                          Entidad reguladora / de control
+                        </label>
+                        <WizardHelpTooltip
+                          label="Entidad reguladora o de control"
+                          title="Organismo receptor"
+                          content="Seleccione el supervisor que recibe este archivo o elija «Sin entidad reguladora» si configura un reporte interno."
+                          align="right"
+                        />
+                      </div>
+                      <SearchableSelector
+                        id="wizard-regulator"
+                        label="Entidad reguladora / de control"
+                        value={regulatorSelect}
+                        displayValue={regulatorDisplayLabel}
+                        searchPlaceholder="Buscar entidad de control por nombre o sigla..."
+                        searchAriaLabel="Buscar entidad reguladora o de control"
+                        dropdownDirection="up"
+                        pinnedTopOptions={[
+                          {
+                            value: NO_REGULATOR_LABEL,
+                            label: 'Sin entidad reguladora (Salida personalizada / Uso interno)',
+                            meta: 'Formato propio o reporte gerencial sin ente regulador asignado',
+                            keywords: 'sin entidad reguladora salida personalizada interna custom',
+                          },
+                        ]}
+                        options={regulatorOptions}
+                        pinnedBottomOptions={[
+                          {
+                            value: CUSTOM_REGULATOR_SENTINEL,
+                            label: 'Otra entidad supervisora (especificar manualmente)...',
+                            meta: 'Ingresar nombre personalizado de autoridad o receptor',
+                            keywords: 'otra entidad manual especificar',
+                          },
+                        ]}
+                        onSelect={(val) => handleRegulatorSelectChange(val)}
+                        emptyText={`No hay entidades de control coincidentes para ${jurisdiction}.`}
+                      />
+
+                      {regulatorSelect === CUSTOM_REGULATOR_SENTINEL && (
+                        <input
+                          ref={customRegulatorInputRef}
+                          type="text"
+                          aria-label="Nombre de entidad supervisora personalizada"
+                          value={customRegulatorName}
+                          onChange={(e) => setCustomRegulatorName(e.target.value)}
+                          placeholder="Escriba el nombre de la entidad o receptor..."
+                          className="mt-2 w-full border border-slate-300 rounded-md px-3 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C]"
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  {creationMode === 'manual' &&
+                    wizardSimilarityReport &&
+                    wizardSimilarityReport.candidates.length > 0 && (
+                      <SimilarOutputsRecommendationPanel
+                        compact
+                        maxVisible={2}
+                        title="Salidas existentes similares"
+                        report={wizardSimilarityReport}
+                        onUseExisting={(out) => {
+                          onClose();
+                          openOutputInBuilder(out.id, 1);
+                        }}
+                        onAssociateByReference={(out) => {
+                          onClose();
+                          openAssociationForOutput(out.id);
+                        }}
+                        onDeriveVariant={(out) => {
+                          const variantCode = buildAutoOutputCode(name || `${out.code}-VAR`, existingCodes);
+                          const created = deriveVariantFromOutput(
+                            out.id,
+                            variantCode,
+                            name.trim() || `${out.name} (Variante)`
+                          );
+                          onClose();
+                          if (created) openOutputInBuilder(created.id, 1);
+                        }}
+                        onDuplicateIndependent={(out) => {
+                          const copyCode = buildAutoOutputCode(name || `${out.code}-COPIA`, existingCodes);
+                          const created = duplicateOutputIndependently(
+                            out.id,
+                            copyCode,
+                            name.trim() || `${out.name} (Copia)`
+                          );
+                          onClose();
+                          if (created) openOutputInBuilder(created.id, 1);
+                        }}
+                      />
+                    )}
+                </>
               )}
             </div>
           )}
 
-          {/* STEP 2: ESTRUCTURA DE CAMPOS */}
+          {/* STEP 2: ESTRUCTURA INTERACTIVA Y VISTA PREVIA EN TIEMPO REAL */}
           {step === 2 && (
-            <div className="space-y-5">
+            <div className="space-y-4">
               {/* Origin A: Structure directly interpreted from a Normative Annex by TOTALiA® */}
               {structureOrigin === 'annex' && appliedInterpretation ? (
                 <div
                   data-testid="wizard-annex-structure-banner"
-                  className="rounded-lg border border-emerald-300 bg-emerald-50/70 p-4 space-y-3"
+                  className="rounded-md border border-slate-200 bg-white px-4 py-3 space-y-2.5"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-start gap-2.5 min-w-0">
-                      <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                      <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                       <div className="min-w-0">
-                        <div className="text-xs font-bold text-emerald-950">
-                          Estructura generada directamente desde el anexo normativo interpretado por TOTALiA®
+                        <div className="text-xs font-semibold text-slate-900">
+                          Estructura sugerida por TOTALiA® desde anexo técnico
                         </div>
-                        <p className="text-[11px] text-emerald-900 mt-0.5">
-                          Documento fuente: <strong className="font-mono">{appliedInterpretation.sourceFileName}</strong> ·{' '}
-                          <strong className="tabular-nums">{fields.length}</strong> campo(s) reales ·{' '}
-                          <strong className="tabular-nums">
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          <span className="font-mono text-slate-800">{appliedInterpretation.sourceFileName}</span> ·{' '}
+                          <span className="tabular-nums">{fields.length} campo(s)</span> ·{' '}
+                          <span className="tabular-nums">
                             {appliedAiMeta?.sections?.length ||
                               new Set(fields.map((f) => f.recordSection)).size}
-                          </strong>{' '}
+                          </span>{' '}
                           sección(es) ·{' '}
-                          <strong className="tabular-nums">
+                          <span className="tabular-nums">
                             {appliedAiMeta?.validationRules?.length || 0}
-                          </strong>{' '}
-                          regla(s) de validación. Ninguna plantilla genérica sustituye esta estructura.
+                          </span>{' '}
+                          regla(s).
                         </p>
+                        {appliedInterpretation.sufficiencyAssessment?.formatRationale && (
+                          <p className="text-[11px] text-slate-700 mt-1 leading-snug">
+                            <span className="font-semibold text-[#0F1F38]">
+                              Coherencia normativa:
+                            </span>{' '}
+                            {appliedInterpretation.sufficiencyAssessment.formatRationale}
+                          </p>
+                        )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleOpenAdvancedOptions}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#1E4E8C] hover:bg-[#163A69] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>Crear borrador y abrir en Diagramador visual</span>
-                    </button>
-                  </div>
 
-                  {/* Secondary explicit disclosure if the user deliberately wants to discard the annex structure */}
-                  <div className="pt-2 border-t border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="text-emerald-900/90">
-                      Puede ajustar campos aquí o pasar directamente al Diagramador visual para edición interactiva completa.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowManualStarterOverride((prev) => !prev)}
-                      className="text-slate-600 hover:text-slate-900 underline font-medium cursor-pointer whitespace-nowrap"
-                    >
-                      {showManualStarterOverride
-                        ? 'Ocultar alternativas manuales'
-                        : 'Descartar y usar plantilla estándar o estructura vacía (opcional)'}
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowManualStarterOverride((prev) => !prev)}
+                        className="text-[11px] text-slate-600 hover:text-slate-900 underline font-medium cursor-pointer whitespace-nowrap"
+                      >
+                        {showManualStarterOverride
+                          ? 'Ocultar plantillas'
+                          : 'Cambiar origen'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenAdvancedOptions}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#0F1F38] hover:bg-[#1E4E8C] text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>Abrir en Diagramador visual</span>
+                      </button>
+                    </div>
                   </div>
 
                   {showManualStarterOverride && (
-                    <div className="p-3 rounded-md bg-white border border-amber-300 space-y-2.5">
-                      <div className="text-[11px] text-amber-950 font-semibold flex items-center gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                        <span>
-                          Al seleccionar una alternativa manual se reemplazarán los {fields.length} campos interpretados del anexo.
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="pt-2.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-amber-800 flex items-center gap-1.5 font-medium">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        Reemplazar los {fields.length} campos interpretados del anexo:
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleStarterModeChange('five')}
-                          className="p-2.5 rounded border border-slate-200 hover:border-[#1E4E8C] hover:bg-blue-50/40 text-left cursor-pointer"
+                          className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-medium cursor-pointer"
                         >
-                          <div className="font-semibold text-slate-900">
-                            Plantilla estándar (5 campos)
-                          </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Reemplaza por plantilla base de cartera
-                          </div>
+                          Plantilla estándar (5)
                         </button>
                         <button
                           type="button"
                           onClick={() => handleStarterModeChange('single')}
-                          className="p-2.5 rounded border border-slate-200 hover:border-[#1E4E8C] hover:bg-blue-50/40 text-left cursor-pointer"
+                          className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-medium cursor-pointer"
                         >
-                          <div className="font-semibold text-slate-900">
-                            Estructura mínima (1 campo)
-                          </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Solo ID Obligación inicial
-                          </div>
+                          Mínima (1)
                         </button>
                         <button
                           type="button"
                           onClick={() => handleStarterModeChange('empty')}
-                          className="p-2.5 rounded border border-slate-200 hover:border-[#1E4E8C] hover:bg-blue-50/40 text-left cursor-pointer"
+                          className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-medium cursor-pointer"
                         >
-                          <div className="font-semibold text-slate-900">
-                            Estructura vacía (0 campos)
-                          </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Iniciar desde cero manualmente
-                          </div>
+                          Vacía (0)
                         </button>
                       </div>
                     </div>
@@ -1503,16 +1982,16 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                 /* Zero-field diagnostic when TOTALiA® could not extract structured fields */
                 <div
                   data-testid="wizard-annex-zero-fields-diagnostic"
-                  className="rounded-lg border border-amber-300 bg-amber-50/80 p-4 space-y-3"
+                  className="rounded-md border border-amber-300 bg-amber-50/70 p-3.5 space-y-2.5"
                 >
                   <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <div className="text-xs font-bold text-amber-950">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-semibold text-amber-950">
                         TOTALiA® no identificó campos estructurados en “{appliedInterpretation.sourceFileName}”
                       </div>
                       <p className="text-[11px] text-amber-900">
-                        No se aplicó ninguna plantilla genérica de forma automática. Elija explícitamente cómo desea continuar:
+                        No se aplicó ninguna plantilla genérica de forma automática. Seleccione cómo continuar:
                       </p>
                     </div>
                   </div>
@@ -1526,366 +2005,143 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white font-semibold cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Reintentar interpretación con TOTALiA®</span>
+                      <span>Reintentar con TOTALiA®</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setAnnexZeroFieldsDetected(false)}
-                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
+                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-medium cursor-pointer"
                     >
-                      Continuar con estructura vacía (manual)
+                      Continuar manual (0 campos)
                     </button>
                     <button
                       type="button"
                       onClick={() => handleStarterModeChange('five')}
-                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
+                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-medium cursor-pointer"
                     >
-                      Usar plantilla estándar de 5 campos
+                      Usar plantilla estándar (5)
                     </button>
                   </div>
                 </div>
               ) : (
-                /* Paths B & C (Template / Minimal / Empty) + Quick link to Path A (Annex Import) */
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                      Origen de la estructura inicial
+                /* Compact, Sober Origin Strip for Manual Creation / Templates */
+                <div className="rounded-md border border-slate-200 bg-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                      Base de estructura
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStep(1);
-                        setShowAnnexImporter(true);
-                      }}
-                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E4E8C] hover:underline cursor-pointer"
+                    <div
+                      role="group"
+                      aria-label="Seleccionar base de estructura inicial"
+                      className="inline-flex rounded border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200"
                     >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Importar estructura desde anexo normativo con TOTALiA®</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStarterModeChange('five')}
+                        className={`px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          structureOrigin === 'template' && starterMode === 'five'
+                            ? 'bg-[#0F1F38] text-white'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Estándar (5 campos)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStarterModeChange('single')}
+                        className={`px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          structureOrigin === 'template' && starterMode === 'single'
+                            ? 'bg-[#0F1F38] text-white'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Mínima (1 campo)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStarterModeChange('empty')}
+                        className={`px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          structureOrigin === 'empty'
+                            ? 'bg-[#0F1F38] text-white'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Vacía (manual)
+                      </button>
+                    </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => handleStarterModeChange('five')}
-                      className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
-                        structureOrigin === 'template' && starterMode === 'five'
-                          ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="font-semibold text-slate-900">
-                        Plantilla estándar de 5 campos
-                      </div>
-                      <div className="text-[11px] text-slate-600 mt-0.5">
-                        Fecha de Corte, ID Obligación, Nombre o Razón Social, Saldo al Corte y Estado.
-                      </div>
-                    </button>
 
-                    <button
-                      type="button"
-                      onClick={() => handleStarterModeChange('single')}
-                      className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
-                        structureOrigin === 'template' && starterMode === 'single'
-                          ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="font-semibold text-slate-900">
-                        Estructura inicial mínima (1 campo)
-                      </div>
-                      <div className="text-[11px] text-slate-600 mt-0.5">
-                        Inicia únicamente con ID Obligación para agregar sus columnas a medida.
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleStarterModeChange('empty')}
-                      className={`p-3 rounded-md border text-left transition-all cursor-pointer ${
-                        structureOrigin === 'empty'
-                          ? 'border-[#1E4E8C] bg-blue-50/60 ring-1 ring-[#1E4E8C]'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="font-semibold text-slate-900">
-                        Estructura vacía (0 campos)
-                      </div>
-                      <div className="text-[11px] text-slate-600 mt-0.5">
-                        Construya los campos desde cero sin columnas genéricas precargadas.
-                      </div>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStep(1);
+                      setCreationMode('totalia');
+                      setShowAnnexImporter(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E4E8C] hover:underline whitespace-nowrap cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {hasUnanalyzedTotaliaInputs
+                        ? `Analizar ${totaliaState.attachedDocs.length || 1} insumo(s) guardado(s) en TOTALiA®`
+                        : 'Importar desde anexo técnico con TOTALiA®'}
+                    </span>
+                  </button>
                 </div>
               )}
 
-              {/* Quick Field Add Bar */}
-              <form
-                onSubmit={handleQuickAddField}
-                className="p-3 rounded-md bg-slate-50 border border-slate-200 flex flex-wrap items-center gap-2.5"
-              >
-                <input
-                  type="text"
-                  aria-label="Nombre del campo a agregar"
-                  value={quickLabel}
-                  onChange={(e) => setQuickLabel(e.target.value)}
-                  placeholder="Agregar campo (ej. Saldo Capital en Mora)"
-                  className="flex-1 min-w-[200px] border border-slate-300 rounded px-3 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-[#1E4E8C]"
-                />
-                <select
-                  aria-label="Tipo de dato del campo a agregar"
-                  value={quickDataType}
-                  onChange={(e) =>
-                    setQuickDataType(e.target.value as StructureField['dataType'])
-                  }
-                  className="border border-slate-300 rounded px-2.5 py-1.5 bg-white text-slate-900 font-medium"
-                >
-                  <option value="Texto">Texto</option>
-                  <option value="Entero">Entero</option>
-                  <option value="Decimal">Decimal</option>
-                  <option value="Fecha">Fecha</option>
-                  <option value="Booleano">Booleano</option>
-                  <option value="Catálogo">Catálogo</option>
-                </select>
-                <label className="inline-flex items-center gap-1.5 text-slate-700 font-medium cursor-pointer px-1">
-                  <input
-                    type="checkbox"
-                    checked={quickRequired}
-                    onChange={(e) => setQuickRequired(e.target.checked)}
-                  />
-                  <span>Obligatorio</span>
-                </label>
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#1E4E8C] hover:bg-[#163A69] text-white font-semibold whitespace-nowrap cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Agregar campo
-                </button>
-              </form>
+              <WizardGuidanceStrip
+                items={wizardGuidance.items}
+                onAction={handleGuidanceAction}
+              />
 
-              {/* High-Density Editable Fields Table */}
-              <div className="border border-slate-200 rounded-md overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-                  <span>
-                    <strong className="text-slate-900 tabular-nums">{fields.length}</strong>{' '}
-                    campo(s) en la estructura ({selectedOutputType?.family})
-                    {structureOrigin === 'annex' && (
-                      <span className="ml-2 text-emerald-800 font-semibold">
-                        · Origen: Anexo interpretado TOTALiA®
-                      </span>
-                    )}
-                  </span>
-                  {selectedOutputType?.family === 'TXT' && (
-                    <span className="font-mono tabular-nums text-slate-700">
-                      Longitud acumulada: <strong>{totalTxtLength}</strong> caracteres
-                    </span>
-                  )}
-                </div>
-
-                {fields.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-600 bg-white">
-                    La estructura está vacía (0 campos). Agregue campos arriba o cree el borrador para diseñarlo en el Diagramador visual.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-white border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
-                          <th className="py-2 px-3 w-10">#</th>
-                          <th className="py-2 px-3 w-28">Sección</th>
-                          <th className="py-2 px-3">Nombre del campo</th>
-                          <th className="py-2 px-3 w-32">Tipo</th>
-                          <th className="py-2 px-3 w-24 text-right">Long.</th>
-                          <th className="py-2 px-3 w-20 text-center">Oblig.</th>
-                          <th className="py-2 px-3 w-28 text-right">Acciones</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 bg-white">
-                        {fields.map((f, index) => {
-                          const hasPos =
-                            typeof f.startPosition === 'number' &&
-                            typeof f.endPosition === 'number';
-                          const startPos = f.startPosition || 1;
-                          const endPos =
-                            f.endPosition || startPos + Math.max(1, f.length || 1) - 1;
-                          return (
-                            <tr key={f.id} className="hover:bg-slate-50/80 transition-colors">
-                              <td className="py-2 px-3 font-mono font-semibold text-slate-500 tabular-nums">
-                                {f.order}
-                              </td>
-                              <td className="py-2 px-3">
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700">
-                                  {f.recordSection}
-                                </span>
-                                {f.recordTypeCode && (
-                                  <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                                    Tipo {f.recordTypeCode}
-                                  </div>
-                                )}
-                              </td>
-                              <td className="py-2 px-3">
-                                <input
-                                  type="text"
-                                  aria-label={`Nombre campo ${f.order}`}
-                                  value={f.label}
-                                  onChange={(e) =>
-                                    handleUpdateModalField(f.id, { label: e.target.value })
-                                  }
-                                  className="w-full font-medium text-slate-900 bg-transparent border-b border-transparent focus:border-[#1E4E8C] focus:bg-white px-1 py-0.5 rounded focus:outline-none"
-                                />
-                                <div className="text-[10px] font-mono text-slate-500 px-1 tabular-nums flex flex-wrap items-center gap-1.5">
-                                  <span>{f.technicalName}</span>
-                                  {(selectedOutputType?.family === 'TXT' || hasPos) && (
-                                    <span>· Pos [{startPos}..{endPos}]</span>
-                                  )}
-                                  {f.evidenceLevel && structureOrigin === 'annex' && (
-                                    <span
-                                      className={`font-sans font-semibold px-1 rounded ${
-                                        f.evidenceLevel === 'Explícito'
-                                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                          : 'bg-amber-50 text-amber-800 border border-amber-200'
-                                      }`}
-                                    >
-                                      {f.evidenceLevel}
-                                    </span>
-                                  )}
-                                  {f.pendingAttributes && f.pendingAttributes.length > 0 && (
-                                    <span className="font-sans text-amber-800">
-                                      · Pendiente: {f.pendingAttributes.join(', ')}
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                              <td className="py-2 px-3">
-                                <select
-                                  aria-label={`Tipo campo ${f.order}`}
-                                  value={f.dataType}
-                                  onChange={(e) =>
-                                    handleUpdateModalField(f.id, {
-                                      dataType: e.target.value as StructureField['dataType'],
-                                    })
-                                  }
-                                  className="w-full border border-slate-200 rounded px-2 py-1 bg-white text-slate-800"
-                                >
-                                  <option value="Texto">Texto</option>
-                                  <option value="Entero">Entero</option>
-                                  <option value="Decimal">Decimal</option>
-                                  <option value="Fecha">Fecha</option>
-                                  <option value="Booleano">Booleano</option>
-                                  <option value="Catálogo">Catálogo</option>
-                                </select>
-                              </td>
-                              <td className="py-2 px-3 text-right">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  aria-label={`Longitud campo ${f.order}`}
-                                  value={f.length}
-                                  onChange={(e) =>
-                                    handleUpdateModalField(f.id, {
-                                      length: Number(e.target.value),
-                                    })
-                                  }
-                                  className="w-16 border border-slate-200 rounded px-2 py-1 text-right font-mono tabular-nums text-slate-900"
-                                />
-                              </td>
-                              <td className="py-2 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Obligatorio campo ${f.order}`}
-                                  checked={f.required}
-                                  onChange={(e) =>
-                                    handleUpdateModalField(f.id, { required: e.target.checked })
-                                  }
-                                />
-                              </td>
-                              <td className="py-2 px-3 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-0.5">
-                                  <button
-                                    type="button"
-                                    disabled={index === 0}
-                                    onClick={() => handleMoveModalField(index, 'up')}
-                                    className="p-1 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 cursor-pointer"
-                                    title="Subir campo"
-                                  >
-                                    <ArrowUp className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={index === fields.length - 1}
-                                    onClick={() => handleMoveModalField(index, 'down')}
-                                    className="p-1 rounded hover:bg-slate-200 text-slate-600 disabled:opacity-30 cursor-pointer"
-                                    title="Bajar campo"
-                                  >
-                                    <ArrowDown className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={structureOrigin !== 'empty' && fields.length <= 1}
-                                    onClick={() => handleDeleteModalField(f.id)}
-                                    className="p-1 rounded hover:bg-rose-100 text-rose-700 disabled:opacity-30 cursor-pointer"
-                                    title="Eliminar campo"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              {wizardSimilarityReport && wizardSimilarityReport.candidates.length > 0 && (
-                <SimilarOutputsRecommendationPanel
-                  compact
-                  maxVisible={3}
-                  title="Coincidencias estructurales detectadas con los campos configurados"
-                  report={wizardSimilarityReport}
-                  onUseExisting={(out) => {
-                    onClose();
-                    openOutputInBuilder(out.id, 1);
-                  }}
-                  onAssociateByReference={(out) => {
-                    onClose();
-                    openAssociationForOutput(out.id);
-                  }}
-                  onDeriveVariant={(out) => {
-                    const autoCode = buildAutoOutputCode(name || `${out.code}-VAR`, existingCodes);
-                    const created = deriveVariantFromOutput(
-                      out.id,
-                      autoCode,
-                      name.trim() || `${out.name} (Variante)`
-                    );
-                    onClose();
-                    if (created) openOutputInBuilder(created.id, 1);
-                  }}
-                  onDuplicateIndependent={(out) => {
-                    const autoCode = buildAutoOutputCode(name || `${out.code}-COPIA`, existingCodes);
-                    const created = duplicateOutputIndependently(
-                      out.id,
-                      autoCode,
-                      name.trim() || `${out.name} (Copia)`
-                    );
-                    onClose();
-                    if (created) openOutputInBuilder(created.id, 1);
-                  }}
-                />
-              )}
+              {/* Graphical Vertical Column Reordering + Real-Time Approximate Output Preview */}
+              <WizardGraphicalStructureEditor
+                fields={fields}
+                family={selectedOutputType?.family || 'CSV'}
+                outputTypes={outputTypes}
+                selectedOutputTypeId={selectedOutputType?.id || outputTypeId}
+                onSelectOutputType={handleSelectOutputType}
+                outputName={name}
+                outputCode={autoCode}
+                jurisdiction={jurisdiction}
+                regulator={effectiveRegulator}
+                structureOrigin={structureOrigin}
+                formatSettings={formatSettings}
+                onChangeFormatSettings={handleChangeFormatSettings}
+                onReorderFields={handleReorderModalFields}
+                onUpdateField={handleUpdateModalField}
+                onDeleteField={handleDeleteModalField}
+                onQuickAddField={handleQuickAddField}
+                requestedFormatFieldId={requestedFormatFieldId}
+                onClearRequestedFormatField={() => setRequestedFormatFieldId(null)}
+                sections={appliedAiMeta?.sections}
+                validationRules={appliedAiMeta?.validationRules}
+                interpretation={appliedInterpretation}
+                fileNamePattern={appliedAiMeta?.composition?.fileNamePattern}
+              />
             </div>
           )}
 
           {/* STEP 3: ASOCIAR FORMATOS DE DESTINO (OPCIONAL / MULTI-SELECCIÓN) */}
           {step === 3 && (
             <div className="space-y-4">
+              <WizardGuidanceStrip
+                items={wizardGuidance.items}
+                onAction={handleGuidanceAction}
+              />
+
               <div className="p-3 rounded-md bg-slate-50 border border-slate-200 flex items-start justify-between gap-3">
                 <div className="space-y-0.5">
                   <div className="font-semibold text-slate-900 flex items-center gap-1.5">
                     <Link2 className="w-3.5 h-3.5 text-[#1E4E8C]" />
                     <span>Asociación a uno o más formatos de destino (opcional)</span>
+                    <WizardHelpTooltip
+                      label="Asociación a formatos de destino"
+                      title="Reutilización sin duplicar salidas"
+                      content="Una misma configuración de salida puede vincularse a múltiples formatos regulatorios compatibles, definiendo transmisión, modalidad y estado inicial por cada vínculo."
+                      align="left"
+                    />
                   </div>
                   <p className="text-[11px] text-slate-600">
                     {isCustomNoRegulator
@@ -2178,15 +2434,31 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
 
           {/* STEP 4: REVISIÓN Y CREACIÓN */}
           {step === 4 && (
-            <div className="space-y-5">
+            <div className="space-y-4">
+              <WizardReadinessSummary
+                checks={wizardGuidance.readinessChecklist}
+                onGoToStep={(target) => setStep(target)}
+              />
+
+              <WizardGuidanceStrip
+                items={wizardGuidance.items}
+                onAction={handleGuidanceAction}
+              />
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 {/* Summary of Auto-filled Configuration */}
-                <div className="lg:col-span-6 border border-slate-200 rounded-md p-4 space-y-3">
+                <div className="lg:col-span-6 bg-white border border-slate-200 rounded-md p-4 space-y-3">
                   <div className="flex items-center gap-2 pb-2 border-b border-slate-200">
                     <FileCode2 className="w-4 h-4 text-[#1E4E8C]" />
                     <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                      Configuración automática aplicada
+                      Configuración aplicada según anexo técnico
                     </h3>
+                    <WizardHelpTooltip
+                      label="Configuración aplicada"
+                      title="Parámetros que se guardarán"
+                      content="Resumen de la identidad, familia técnica, separador, codificación y nombre dinámico que quedarán persistidos en el borrador inicial."
+                      align="left"
+                    />
                   </div>
 
                   <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
@@ -2213,15 +2485,12 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                     <div>
                       <dt className="text-[11px] text-slate-500">Codificación / Separador</dt>
                       <dd className="font-mono text-slate-900 mt-0.5">
-                        {appliedAiMeta?.composition?.encoding ||
-                          (selectedOutputType?.family === 'AVRO' ? 'Binario' : 'UTF-8')}{' '}
-                        ·{' '}
-                        {appliedAiMeta?.composition?.delimiter ||
-                          (selectedOutputType?.family === 'CSV'
-                            ? 'Punto y coma (;)'
-                            : selectedOutputType?.family === 'TXT'
-                            ? 'Ancho fijo'
-                            : 'Estándar')}
+                        {formatSettings.encoding} ·{' '}
+                        {selectedOutputType?.family === 'CSV' ||
+                        selectedOutputType?.family === 'TXT'
+                          ? getSeparatorMetadata(formatSettings.delimiter).label
+                          : 'Estándar'}
+                        {formatSettings.includeHeader ? ' · Con encabezado' : ' · Sin encabezado'}
                       </dd>
                     </div>
                     <div>
@@ -2248,22 +2517,50 @@ export const SimplifiedOutputWizardModal: React.FC<SimplifiedOutputWizardModalPr
                         {resolvedFileNamePreview}
                       </dd>
                     </div>
+                    {step4PreviewSnippet && step4PreviewSnippet.serializedLines.length > 0 && (
+                      <div className="col-span-2 pt-2 border-t border-slate-100">
+                        <dt className="text-[11px] text-slate-500 mb-1">
+                          Muestra aproximada del formato de salida
+                        </dt>
+                        <dd className="bg-[#0F172A] text-slate-100 font-mono text-[10px] rounded p-2.5 overflow-x-auto whitespace-pre leading-relaxed">
+                          {step4PreviewSnippet.serializedLines.slice(0, 3).join('\n')}
+                        </dd>
+                      </div>
+                    )}
                   </dl>
                 </div>
 
                 {/* Compact Preview of Defined Structure */}
-                <div className="lg:col-span-6 border border-slate-200 rounded-md overflow-hidden flex flex-col">
-                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                <div className="lg:col-span-6 border border-slate-200 rounded-md overflow-hidden flex flex-col bg-white">
+                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
                       Estructura de salida ({fields.length} campos)
                     </h3>
-                    <button
-                      type="button"
-                      onClick={() => setStep(2)}
-                      className="text-[11px] font-semibold text-[#1E4E8C] hover:underline cursor-pointer"
-                    >
-                      Editar campos
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      <ProcessedStructureExportMenu
+                        label="Exportar estructura"
+                        exportInput={{
+                          outputName: name.trim() || 'Salida Regulatoria',
+                          outputCode: autoCode,
+                          family: selectedOutputType?.family || 'CSV',
+                          jurisdiction,
+                          regulator: effectiveRegulator,
+                          fileNamePattern: appliedAiMeta?.composition?.fileNamePattern,
+                          formatSettings,
+                          fields,
+                          sections: appliedAiMeta?.sections,
+                          validationRules: appliedAiMeta?.validationRules,
+                          interpretation: appliedInterpretation,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setStep(2)}
+                        className="text-[11px] font-semibold text-[#1E4E8C] hover:underline cursor-pointer"
+                      >
+                        Editar campos
+                      </button>
+                    </div>
                   </div>
 
                   <div className="overflow-y-auto max-h-60">

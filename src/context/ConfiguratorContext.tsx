@@ -40,10 +40,12 @@ import {
   INITIAL_TRANSMISSION_TYPES,
 } from '../domain/seedData';
 import {
+  WizardFormatSelection,
   analyzeSourceStructureUpdateImpact,
   applyNewBaseToVariant,
   areOutputsInSameLogicalFamily,
   buildVariantInheritanceSpec,
+  buildWizardAssociationRecords,
   compareVariantWithBaseVersion,
   evaluateFormatDependencies,
   generateOutputArtifact,
@@ -55,6 +57,10 @@ import {
   validateVariantNormativeProtection,
   validateVersionAdoptionInAssociation,
 } from '../domain/engine';
+import {
+  WizardSessionSnapshot,
+  syncAdvancedBuilderDraftIntoWizardSession,
+} from '../domain/wizardSessionTypes';
 import {
   computeCanonicalOutputFingerprint,
   formatSha256Digest,
@@ -233,6 +239,24 @@ interface ConfiguratorContextValue {
   }) => ExecutionRun | null;
   updateRunDeliveryState: (runId: string, nextDeliveryState: ExecutionRun['deliveryState'], ack?: string) => void;
 
+  // Output Wizard Session & Bidirectional Handoff with Opciones Avanzadas
+  isWizardOpen: boolean;
+  wizardSession: WizardSessionSnapshot | null;
+  openOutputWizard: (options?: { resume?: boolean }) => void;
+  closeOutputWizard: (options?: { keepSession?: boolean }) => void;
+  saveWizardSession: (snapshot: WizardSessionSnapshot | null) => void;
+  handoffWizardToAdvancedBuilder: (
+    draft: ConfiguredOutput,
+    sessionSnapshot: WizardSessionSnapshot,
+    targetBuilderStep?: number
+  ) => void;
+  returnFromAdvancedBuilderToWizard: (latestBuilderDraft: ConfiguredOutput) => void;
+  completeOutputWizard: (
+    created: ConfiguredOutput,
+    formatSelections: WizardFormatSelection[],
+    openAdvancedBuilder: boolean
+  ) => void;
+
   // Persistence Export / Import / Reset & Storage Health
   persistenceIssue: PersistenceIssue | null;
   clearPersistenceIssue: () => void;
@@ -260,6 +284,8 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [globalEntity, setGlobalEntity] = useState<string>('Entidad DEMO');
   const [activeUserRole, setActiveUserRole] = useState<UserRole>('Implementador técnico / regulatorio');
   const [lastSavedAt, setLastSavedAt] = useState<string>(getNowTimeOnly());
+  const [isWizardOpen, setIsWizardOpen] = useState<boolean>(false);
+  const [wizardSession, setWizardSession] = useState<WizardSessionSnapshot | null>(null);
 
   const [outputTypes, setOutputTypes] = useState<OutputType[]>(INITIAL_OUTPUT_TYPES);
   const [configuredOutputs, setConfiguredOutputs] = useState<ConfiguredOutput[]>(INITIAL_CONFIGURED_OUTPUTS);
@@ -2374,6 +2400,113 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
     notify('info', 'Datos de demostración restaurados al estado inicial de fábrica.');
   };
 
+  const openOutputWizard = (options?: { resume?: boolean }) => {
+    if (!options?.resume) {
+      setWizardSession(null);
+    }
+    setIsWizardOpen(true);
+  };
+
+  const closeOutputWizard = (options?: { keepSession?: boolean }) => {
+    setIsWizardOpen(false);
+    if (!options?.keepSession) {
+      setWizardSession(null);
+    }
+  };
+
+  const saveWizardSession = (snapshot: WizardSessionSnapshot | null) => {
+    setWizardSession(snapshot);
+  };
+
+  const handoffWizardToAdvancedBuilder = (
+    draft: ConfiguredOutput,
+    sessionSnapshot: WizardSessionSnapshot,
+    targetBuilderStep = 2
+  ) => {
+    saveConfiguredOutput(draft, true);
+    setSelectedOutputId(draft.id);
+    setWizardSession({
+      ...sessionSnapshot,
+      draftOutputId: draft.id,
+    });
+    setIsWizardOpen(false);
+    openOutputInBuilder(draft.id, targetBuilderStep);
+    notify(
+      'info',
+      `Opciones avanzadas abiertas para "${draft.code}". Cuando termine sus ajustes, use "Volver al asistente (Paso ${sessionSnapshot.returnStep})" en la barra superior.`
+    );
+  };
+
+  const returnFromAdvancedBuilderToWizard = (latestBuilderDraft: ConfiguredOutput) => {
+    saveConfiguredOutput(latestBuilderDraft, true);
+    setWizardSession((prev) => {
+      if (!prev) return prev;
+      return syncAdvancedBuilderDraftIntoWizardSession({
+        session: prev,
+        builderDraft: latestBuilderDraft,
+        outputTypes,
+        receivingOrganisms,
+      });
+    });
+    setIsWizardOpen(true);
+    notify(
+      'success',
+      `Cambios avanzados sincronizados en el asistente (${latestBuilderDraft.fields.length} campo(s)).`
+    );
+  };
+
+  const completeOutputWizard = (
+    created: ConfiguredOutput,
+    formatSelections: WizardFormatSelection[],
+    openAdvancedBuilder: boolean
+  ) => {
+    saveConfiguredOutput(created, true);
+
+    const outType = outputTypes.find((t) => t.id === created.outputTypeId);
+    const { records, skipped } = buildWizardAssociationRecords({
+      selections: formatSelections,
+      configuredOutput: created,
+      outputType: outType,
+      formats: regulatoryFormats,
+      transmissionTypes,
+      existingAssociations: associations,
+      entityScope: globalEntity,
+      environment: globalEnvironment,
+      deliveryChannelId:
+        created.defaultDeliveryChannelId || deliveryChannels[0]?.id || 'CHAN-MANUAL-01',
+      activeUserRole,
+      nowDate: created.updatedAt,
+    });
+
+    records.forEach((assoc) => saveAssociation(assoc, true));
+
+    setSelectedOutputId(created.id);
+    setWizardSession(null);
+    setIsWizardOpen(false);
+
+    const assocSummary =
+      records.length > 0
+        ? ` y asociada a ${records.length} formato(s) de destino`
+        : '';
+    const skippedNotice =
+      skipped.length > 0
+        ? ` (${skipped.length} formato(s) omitido(s) por validación: ${skipped[0].reason})`
+        : '';
+
+    if (openAdvancedBuilder) {
+      openOutputInBuilder(created.id, 2);
+      notify(
+        skipped.length > 0 ? 'warning' : 'success',
+        `Salida "${created.code}" (v${created.version} · ${created.fields.length} campos${assocSummary}) abierta en el Diagramador visual (Paso 2).${skippedNotice}`
+      );
+    } else {
+      notify(
+        skipped.length > 0 ? 'warning' : 'success',
+        `Salida "${created.code}" (v${created.version} · ${created.fields.length} campos${assocSummary}) creada en borrador.${skippedNotice}`
+      );
+    }
+  };
+
   return (
     <ConfiguratorContext.Provider
       value={{
@@ -2447,6 +2580,14 @@ export const ConfiguratorProvider: React.FC<{ children: React.ReactNode }> = ({ 
         registerNormativeSourceDoc,
         executeSimulatedRun,
         updateRunDeliveryState,
+        isWizardOpen,
+        wizardSession,
+        openOutputWizard,
+        closeOutputWizard,
+        saveWizardSession,
+        handoffWizardToAdvancedBuilder,
+        returnFromAdvancedBuilderToWizard,
+        completeOutputWizard,
         persistenceIssue,
         clearPersistenceIssue,
         exportCorruptPersistenceBackup,
