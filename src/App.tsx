@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Database,
   GitBranch,
+  HelpCircle,
   Info,
   LayoutGrid,
   Link2,
@@ -34,6 +35,7 @@ import { AssociationsMatrixView } from './components/AssociationsMatrixView';
 import { VersionGovernanceView } from './components/VersionGovernanceView';
 import { TotaliaAssistantView } from './components/TotaliaAssistantView';
 import { ExecutionSimulatorView } from './components/ExecutionSimulatorView';
+import { HelpCenterView } from './components/HelpCenterView';
 import { HelpTooltip } from './components/HelpTooltip';
 import { SimplifiedOutputWizardModal } from './components/SimplifiedOutputWizardModal';
 import { getCutoffDateForPeriod } from './domain/engine';
@@ -87,6 +89,13 @@ const NAV_ITEMS: {
     label: 'Pruebas y generación',
     shortDesc: 'Simulación, validación y descarga',
     icon: Terminal,
+  },
+  {
+    id: 'help',
+    stepNumber: 'G',
+    label: 'Ayuda',
+    shortDesc: 'Manual funcional en PDF y Word',
+    icon: HelpCircle,
   },
 ];
 
@@ -639,6 +648,7 @@ const EnterpriseWorkspaceShell: React.FC = () => {
           {activeModule === 'governance' && <VersionGovernanceView />}
           {activeModule === 'totalia' && <TotaliaAssistantView />}
           {activeModule === 'simulator' && <ExecutionSimulatorView />}
+          {activeModule === 'help' && <HelpCenterView />}
         </main>
       </div>
 

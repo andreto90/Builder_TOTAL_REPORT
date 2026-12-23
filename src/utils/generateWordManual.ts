@@ -4,330 +4,857 @@
  */
 
 import {
-  Document,
-  Packer,
-  Paragraph,
-  TextRun,
-  HeadingLevel,
-  Table,
-  TableRow,
-  TableCell,
-  WidthType,
   AlignmentType,
   BorderStyle,
+  Document,
+  Footer,
+  Header,
+  HeadingLevel,
+  ImageRun,
+  Packer,
+  PageBreak,
+  PageNumber,
+  Paragraph,
+  ShadingType,
+  Table,
+  TableCell,
+  TableLayoutType,
+  TableRow,
+  TextRun,
+  VerticalAlign,
+  WidthType,
 } from 'docx';
+import {
+  MANUAL_CHAPTERS,
+  MANUAL_DIAGRAM_META,
+  MANUAL_METADATA,
+  MANUAL_PARTS,
+  getChaptersByPart,
+  type ManualCallout,
+  type ManualTable,
+} from '../domain/functionalManualContent';
+import {
+  loadPublicImageAsGraphic,
+  renderExecutiveDiagramToPng,
+  type RasterizedGraphic,
+} from './manualDiagramCanvas';
 
-export async function generateAndDownloadWordManual(): Promise<void> {
-  const doc = new Document({
-    sections: [
-      {
-        properties: {},
+const HEX = {
+  navy: '0F1F38',
+  navyMid: '1E3A5F',
+  accent: '1E4E8C',
+  ink: '1E293B',
+  muted: '475569',
+  subtle: '64748B',
+  border: 'CBD5E1',
+  borderSoft: 'E2E8F0',
+  surface: 'F8FAFC',
+  accentTint: 'EFF6FF',
+  successTint: 'F0FDFA',
+  successInk: '0F766E',
+  warnTint: 'FFFBEB',
+  warnInk: '92400E',
+  white: 'FFFFFF',
+};
+
+const FONT_FAMILY = 'Calibri';
+
+function buildTableBlock(table: ManualTable): Array<Paragraph | Table> {
+  const blocks: Array<Paragraph | Table> = [];
+  if (table.title) {
+    blocks.push(
+      new Paragraph({
+        spacing: { before: 140, after: 80 },
         children: [
-          // Title Page / Header
-          new Paragraph({
-            text: 'TÓTAL REPORT® & TOTALiA®',
-            heading: HeadingLevel.TITLE,
-            alignment: AlignmentType.CENTER,
+          new TextRun({
+            text: table.title,
+            bold: true,
+            size: 19,
+            color: HEX.navy,
+            font: FONT_FAMILY,
           }),
-          new Paragraph({
-            text: 'MANUAL DE OPERACIÓN Y REFERENCIA TÉCNICA',
-            heading: HeadingLevel.HEADING_1,
-            alignment: AlignmentType.CENTER,
-          }),
-          new Paragraph({
-            text: 'Configurador de Salidas y Entregas Regulatorias — Guía Integral Enterprise',
-            alignment: AlignmentType.CENTER,
-            run: { italics: true, color: '555555' },
-          }),
-          new Paragraph({ text: '' }),
+        ],
+      })
+    );
+  }
 
-          // 1. Introducción y Arquitectura
-          new Paragraph({
-            text: '1. Introducción y Arquitectura del Dominio',
-            heading: HeadingLevel.HEADING_2,
-          }),
-          new Paragraph({
-            children: [
-              new TextRun(
-                'El Configurador de Salidas y Entregas Regulatorias de TÓTAL REPORT® es una plataforma empresarial avanzada para preparar, validar, versionar y transmitir información requerida por entidades de supervisión y control financiera (SFC, Supersolidaria, DIAN, SBS, BCRP). La arquitectura separa rigurosamente cuatro elementos fundamentales:'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Destino Regulatorio (Módulo D): ', bold: true }),
-              new TextRun(
-                'Formato receptor, periodicidad y condiciones institucionales de entrega.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Estructura de Salida (Configurador / Módulo C): ', bold: true }),
-              new TextRun(
-                'Secciones, campos, tipos, longitudes, formato y delimitadores del archivo final.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Origen de Información (Paso 3): ', bold: true }),
-              new TextRun(
-                'Informes generados por TÓTAL REPORT® o fuentes externas aportadas por el cliente.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Lote de Datos: ', bold: true }),
-              new TextRun(
-                'Registros específicos de una entidad para un periodo y fecha de corte determinados.'
-              ),
-            ],
-          }),
-          new Paragraph({ text: '' }),
+  const colCount = table.headers.length;
+  const colPcts =
+    colCount === 3
+      ? table.headers[0].length <= 8
+        ? [10, 25, 65]
+        : [26, 32, 42]
+      : colCount === 4
+      ? [16, 28, 28, 28]
+      : Array.from({ length: colCount }, () => Math.floor(100 / colCount));
 
-          // 2. Módulos Principales A–F
-          new Paragraph({
-            text: '2. Módulos Principales del Sistema (A–F)',
-            heading: HeadingLevel.HEADING_2,
-          }),
-          new Paragraph({
-            children: [
-              new TextRun(
-                'La barra de navegación lateral organiza el trabajo diario en seis módulos especializados:'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'A. Salidas Configuidas: ', bold: true }),
-              new TextRun(
-                'Catálogo principal, filtros multicriterio, exportación JSON y creación de nuevas salidas.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'B. Tipos de Salida: ', bold: true }),
-              new TextRun(
-                'Familias técnicas soportadas (CSV, TXT, XML, AVRO, XBRL, PDF, XLSX) y sus parámetros de serialización.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'C. Diseñador de Salidas (7 Pasos): ', bold: true }),
-              new TextRun(
-                'Asistente guiado para configurar desde los datos generales hasta la validación y entrega.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'D. Formatos y Asociaciones: ', bold: true }),
-              new TextRun(
-                'Vínculo de salidas publicadas a uno o varios reportes normativos sin duplicación.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'E. Versiones y Publicación: ', bold: true }),
-              new TextRun(
-                'Control de revisiones, gobierno de aprobación y asistencia inteligente de TOTALiA®.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'F. Pruebas y Generación: ', bold: true }),
-              new TextRun(
-                'Simulación, validación DAQUE, generación de artefactos físicos y descarga.'
-              ),
-            ],
-          }),
-          new Paragraph({ text: '' }),
+  const headerRow = new TableRow({
+    tableHeader: true,
+    children: table.headers.map(
+      (header, idx) =>
+        new TableCell({
+          width: { size: colPcts[idx], type: WidthType.PERCENTAGE },
+          shading: { fill: HEX.navyMid, type: ShadingType.CLEAR },
+          verticalAlign: VerticalAlign.CENTER,
+          margins: { top: 100, bottom: 100, left: 120, right: 120 },
+          children: [
+            new Paragraph({
+              children: [
+                new TextRun({
+                  text: header,
+                  bold: true,
+                  color: HEX.white,
+                  size: 18,
+                  font: FONT_FAMILY,
+                }),
+              ],
+            }),
+          ],
+        })
+    ),
+  });
 
-          // 3. Diseñador en 7 Pasos
-          new Paragraph({
-            text: '3. Guía Paso a Paso del Diseñador (Módulo C)',
-            heading: HeadingLevel.HEADING_2,
-          }),
-          new Paragraph({
-            children: [
-              new TextRun(
-                'El asistente en 7 pasos acompaña al implementador técnico y regulatorio en todo el ciclo de vida:'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 1 (Datos Generales): ', bold: true }),
-              new TextRun(
-                'Definición de nombre funcional, código único, entidad supervisora, país, versión, vigencia y parámetros específicos de familia.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 2 (Estructura del Archivo): ', bold: true }),
-              new TextRun(
-                'Gestión de campos, tipos de datos, longitudes, unidades, alineación, padding, y vista previa interactiva de plantilla.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 3 (Origen de Datos y Mapeo): ', bold: true }),
-              new TextRun(
-                'Selección de informe del sistema (Ruta A) con contadores dinámicos de lotes o fuentes cliente (Ruta B). Asignación de campos con preservación rigurosa de ceros a la izquierda (ej. "000123").'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 4 (Validaciones): ', bold: true }),
-              new TextRun(
-                'Constructor guiado de reglas de validación en múltiples capas (Diseño, Mapeo, DAQUE, Archivo, Coherencia).'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 5 (Generación y Entrega): ', bold: true }),
-              new TextRun(
-                'Patrones de nombres dinámicos con variables de contexto, empaquetado y canales de transmisión.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 6 (Pruebas y Vista Previa): ', bold: true }),
-              new TextRun(
-                'Clasificación de 4 estados (ausencia de lote CES-DAT-000, 0 registros, política vacía, archivo físico generado). Permite diseñar y guardar borrador sin lotes, pero bloquea descarga si falta lote compatible.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: 'Paso 7 (Guardar y Publicar): ', bold: true }),
-              new TextRun(
-                'Resumen ejecutivo, envío a revisión, aprobación y publicación inmutable para proteger las entregas oficiales.'
-              ),
-            ],
-          }),
-          new Paragraph({ text: '' }),
+  const dataRows = table.rows.map(
+    (row, rIdx) =>
+      new TableRow({
+        children: row.map(
+          (cell, cIdx) =>
+            new TableCell({
+              width: { size: colPcts[cIdx], type: WidthType.PERCENTAGE },
+              shading:
+                rIdx % 2 === 1
+                  ? { fill: HEX.surface, type: ShadingType.CLEAR }
+                  : { fill: HEX.white, type: ShadingType.CLEAR },
+              verticalAlign: VerticalAlign.TOP,
+              margins: { top: 85, bottom: 85, left: 120, right: 120 },
+              children: [
+                new Paragraph({
+                  spacing: { after: 0 },
+                  children: [
+                    new TextRun({
+                      text: cell,
+                      bold: cIdx === 0,
+                      color: cIdx === 0 ? HEX.navy : HEX.ink,
+                      size: 18,
+                      font: FONT_FAMILY,
+                    }),
+                  ],
+                }),
+              ],
+            })
+        ),
+      })
+  );
 
-          // 4. Asistencia TOTALiA
-          new Paragraph({
-            text: '4. Asistencia Contextual TOTALiA®',
-            heading: HeadingLevel.HEADING_2,
-          }),
-          new Paragraph({
-            children: [
-              new TextRun(
-                'TOTALiA® provee 8 acciones inteligentes basadas en evidencia normativa y contractual:'
-              ),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '1. Indicar siguiente paso: ', bold: true }),
-              new TextRun('Diagnóstico de avance en 4 frentes con navegación directa.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '2. Revisar estructura: ', bold: true }),
-              new TextRun('Auditoría de campos y tipos contra esquemas normativos.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '3. Sugerir correspondencias: ', bold: true }),
-              new TextRun('Mapeo semántico automatizado con protección de identificadores.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '4. Explicar este error: ', bold: true }),
-              new TextRun('Análisis de causa raíz y guía paso a paso para códigos CES/DAQUE.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '5. Ayúdame a crear / proponer campos y crear la estructura visual correlativa: ', bold: true }),
-              new TextRun('Plantillas estándar validadas.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '6. Evaluar impacto: ', bold: true }),
-              new TextRun('Identificación de formatos y canales consumidores afectados.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '7. Comparar revisión con publicada: ', bold: true }),
-              new TextRun('Diferencias estructurales antes de aprobar.'),
-            ],
-          }),
-          new Paragraph({
-            bullet: { level: 0 },
-            children: [
-              new TextRun({ text: '8. Analizar cambios en origen: ', bold: true }),
-              new TextRun('Detección de columnas o tipos modificados en la fuente.'),
-            ],
-          }),
-          new Paragraph({ text: '' }),
+  blocks.push(
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      layout: TableLayoutType.FIXED,
+      borders: {
+        top: { style: BorderStyle.SINGLE, size: 6, color: HEX.navyMid },
+        bottom: { style: BorderStyle.SINGLE, size: 6, color: HEX.border },
+        left: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+        right: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+        insideHorizontal: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+        insideVertical: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+      },
+      rows: [headerRow, ...dataRows],
+    })
+  );
 
-          // 5. Preguntas Frecuentes
-          new Paragraph({
-            text: '5. Preguntas Frecuentes y Manejo de Incidencias',
-            heading: HeadingLevel.HEADING_2,
-          }),
-          new Paragraph({
+  blocks.push(new Paragraph({ spacing: { after: 120 }, text: '' }));
+  return blocks;
+}
+
+function buildCalloutBlock(callout: ManualCallout): Array<Paragraph | Table> {
+  const fill =
+    callout.tone === 'warning'
+      ? HEX.warnTint
+      : callout.tone === 'success'
+      ? HEX.successTint
+      : HEX.accentTint;
+  const titleColor =
+    callout.tone === 'warning'
+      ? HEX.warnInk
+      : callout.tone === 'success'
+      ? HEX.successInk
+      : HEX.navy;
+
+  const box = new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    borders: {
+      top: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      bottom: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      left: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      right: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+    },
+    rows: [
+      new TableRow({
+        children: [
+          new TableCell({
+            shading: { fill, type: ShadingType.CLEAR },
+            margins: { top: 120, bottom: 120, left: 160, right: 160 },
             children: [
-              new TextRun({ text: '¿Qué significa el código CES-DAT-000 en el Paso 6?\n', bold: true }),
-              new TextRun(
-                'Indica que la estructura es 100% válida y se puede guardar como borrador, pero no existe un lote de datos compatible para la entidad y periodo seleccionados. La generación de archivos físicos y la descarga se habilitan al cargar o seleccionar un lote válido en el Paso 3.'
-              ),
-            ],
-          }),
-          new Paragraph({
-            children: [
-              new TextRun({ text: '\n¿Cómo se modifican salidas en estado Publicada?\n', bold: true }),
-              new TextRun(
-                'Las versiones publicadas son inmutables por seguridad regulatoria. El sistema exige hacer clic en "Crear revisión", generando un borrador editable que no interrumpe las transmisiones vigentes.'
-              ),
+              new Paragraph({
+                spacing: { after: 60 },
+                children: [
+                  new TextRun({
+                    text: callout.title,
+                    bold: true,
+                    color: titleColor,
+                    size: 19,
+                    font: FONT_FAMILY,
+                  }),
+                ],
+              }),
+              new Paragraph({
+                spacing: { after: 0 },
+                children: [
+                  new TextRun({
+                    text: callout.body,
+                    color: HEX.ink,
+                    size: 18,
+                    font: FONT_FAMILY,
+                  }),
+                ],
+              }),
             ],
           }),
         ],
+      }),
+    ],
+  });
+
+  return [box, new Paragraph({ spacing: { after: 120 }, text: '' })];
+}
+
+function buildGraphicBlock(
+  graphic: RasterizedGraphic,
+  code: string,
+  title: string,
+  caption: string,
+  targetWidthPx = 600
+): Array<Paragraph | Table> {
+  const aspect = graphic.height / Math.max(1, graphic.width);
+  const width = targetWidthPx;
+  const height = Math.round(targetWidthPx * aspect);
+
+  const imageFrame = new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    borders: {
+      top: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      bottom: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      left: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      right: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+    },
+    rows: [
+      new TableRow({
+        children: [
+          new TableCell({
+            shading: { fill: HEX.white, type: ShadingType.CLEAR },
+            margins: { top: 80, bottom: 80, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { after: 0 },
+                children: [
+                  new ImageRun({
+                    type: 'png',
+                    data: graphic.bytes,
+                    transformation: { width, height },
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const captionParagraph = new Paragraph({
+    spacing: { before: 90, after: 180 },
+    children: [
+      new TextRun({
+        text: `${code} — ${title}. `,
+        bold: true,
+        color: HEX.navy,
+        size: 17,
+        font: FONT_FAMILY,
+      }),
+      new TextRun({
+        text: caption,
+        italics: true,
+        color: HEX.muted,
+        size: 17,
+        font: FONT_FAMILY,
+      }),
+    ],
+  });
+
+  return [imageFrame, captionParagraph];
+}
+
+export async function generateAndDownloadWordManual(): Promise<void> {
+  // Preload all referenced real application screenshots concurrently
+  const figureSrcs = new Set<string>();
+  for (const ch of MANUAL_CHAPTERS) {
+    for (const sub of ch.subsections) {
+      if (sub.figure?.src) figureSrcs.add(sub.figure.src);
+    }
+  }
+
+  const imageMap = new Map<string, RasterizedGraphic | null>();
+  await Promise.all(
+    Array.from(figureSrcs).map(async (src) => {
+      const loaded = await loadPublicImageAsGraphic(src);
+      imageMap.set(src, loaded);
+    })
+  );
+
+  const children: Array<Paragraph | Table> = [];
+
+  // ---------------------------------------------------------------------------
+  // 1. COVER PAGE
+  // ---------------------------------------------------------------------------
+  children.push(
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: {
+        top: { style: BorderStyle.NONE, size: 0, color: HEX.navy },
+        bottom: { style: BorderStyle.SINGLE, size: 24, color: HEX.accent },
+        left: { style: BorderStyle.NONE, size: 0, color: HEX.navy },
+        right: { style: BorderStyle.NONE, size: 0, color: HEX.navy },
+      },
+      rows: [
+        new TableRow({
+          children: [
+            new TableCell({
+              shading: { fill: HEX.navy, type: ShadingType.CLEAR },
+              margins: { top: 360, bottom: 320, left: 280, right: 280 },
+              children: [
+                new Paragraph({
+                  spacing: { after: 120 },
+                  children: [
+                    new TextRun({
+                      text: MANUAL_METADATA.productName.toUpperCase(),
+                      bold: true,
+                      color: '93C5FD',
+                      size: 20,
+                      font: FONT_FAMILY,
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  spacing: { after: 140 },
+                  children: [
+                    new TextRun({
+                      text: MANUAL_METADATA.documentTitle,
+                      bold: true,
+                      color: HEX.white,
+                      size: 44,
+                      font: FONT_FAMILY,
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  spacing: { after: 180 },
+                  children: [
+                    new TextRun({
+                      text: MANUAL_METADATA.documentSubtitle,
+                      color: 'E2E8F0',
+                      size: 22,
+                      font: FONT_FAMILY,
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  spacing: { after: 0 },
+                  children: [
+                    new TextRun({
+                      text: `${MANUAL_METADATA.version}  ·  ${MANUAL_METADATA.editionDate}  ·  Documentación Oficial Ilustrada`,
+                      bold: true,
+                      color: 'BFDBFE',
+                      size: 18,
+                      font: FONT_FAMILY,
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+  );
+
+  children.push(new Paragraph({ spacing: { after: 180 }, text: '' }));
+
+  // 4-column executive summary KPI table
+  children.push(
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      layout: TableLayoutType.FIXED,
+      borders: {
+        top: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+        bottom: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+        left: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+        right: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+        insideVertical: { style: BorderStyle.SINGLE, size: 4, color: HEX.border },
+      },
+      rows: [
+        new TableRow({
+          children: MANUAL_METADATA.stats.map(
+            (st) =>
+              new TableCell({
+                width: { size: 25, type: WidthType.PERCENTAGE },
+                shading: { fill: HEX.surface, type: ShadingType.CLEAR },
+                margins: { top: 120, bottom: 120, left: 110, right: 110 },
+                children: [
+                  new Paragraph({
+                    spacing: { after: 40 },
+                    children: [
+                      new TextRun({
+                        text: st.value,
+                        bold: true,
+                        color: HEX.accent,
+                        size: 28,
+                        font: FONT_FAMILY,
+                      }),
+                    ],
+                  }),
+                  new Paragraph({
+                    spacing: { after: 40 },
+                    children: [
+                      new TextRun({
+                        text: st.label,
+                        bold: true,
+                        color: HEX.navy,
+                        size: 17,
+                        font: FONT_FAMILY,
+                      }),
+                    ],
+                  }),
+                  new Paragraph({
+                    spacing: { after: 0 },
+                    children: [
+                      new TextRun({
+                        text: st.detail,
+                        color: HEX.muted,
+                        size: 15,
+                        font: FONT_FAMILY,
+                      }),
+                    ],
+                  }),
+                ],
+              })
+          ),
+        }),
+      ],
+    })
+  );
+
+  children.push(new Paragraph({ spacing: { after: 140 }, text: '' }));
+
+  // Scope summary panel
+  children.push(
+    ...buildCalloutBlock({
+      tone: 'info',
+      title: 'Alcance de esta documentación',
+      body: MANUAL_METADATA.scopeSummary,
+    })
+  );
+
+  // Table of Contents on cover page split into Parte I and Parte II
+  children.push(
+    new Paragraph({
+      spacing: { before: 80, after: 80 },
+      children: [
+        new TextRun({
+          text: 'Índice de Contenidos',
+          bold: true,
+          color: HEX.navy,
+          size: 26,
+          font: FONT_FAMILY,
+        }),
+      ],
+    })
+  );
+
+  children.push(
+    ...buildTableBlock({
+      title: `${MANUAL_PARTS.functional.code} — ${MANUAL_PARTS.functional.label}`,
+      headers: ['Cap.', 'Título del capítulo', 'Alcance operativo'],
+      rows: getChaptersByPart('functional').map((ch) => [ch.number, ch.title, ch.summary]),
+    })
+  );
+
+  children.push(
+    ...buildTableBlock({
+      title: `${MANUAL_PARTS['design-engineering'].code} — ${MANUAL_PARTS['design-engineering'].label}`,
+      headers: ['Apdo.', 'Anexo independiente', 'Alcance metodológico y técnico'],
+      rows: getChaptersByPart('design-engineering').map((ch) => [ch.number, ch.title, ch.summary]),
+    })
+  );
+
+  // ---------------------------------------------------------------------------
+  // 2. CHAPTERS 01 – 06 (PARTE I) AND STANDALONE APPENDIX 07 – 08 (PARTE II)
+  // ---------------------------------------------------------------------------
+  let insertedPart2Divider = false;
+  for (const chapter of MANUAL_CHAPTERS) {
+    if (chapter.part === 'design-engineering' && !insertedPart2Divider) {
+      insertedPart2Divider = true;
+      const part2 = MANUAL_PARTS['design-engineering'];
+      children.push(
+        new Paragraph({
+          children: [new PageBreak()],
+        })
+      );
+      children.push(new Paragraph({ spacing: { before: 700 }, text: '' }));
+      children.push(
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          borders: {
+            top: { style: BorderStyle.NONE, size: 0, color: HEX.navyMid },
+            bottom: { style: BorderStyle.SINGLE, size: 24, color: HEX.accent },
+            left: { style: BorderStyle.NONE, size: 0, color: HEX.navyMid },
+            right: { style: BorderStyle.NONE, size: 0, color: HEX.navyMid },
+          },
+          rows: [
+            new TableRow({
+              children: [
+                new TableCell({
+                  shading: { fill: HEX.navyMid, type: ShadingType.CLEAR },
+                  margins: { top: 320, bottom: 320, left: 260, right: 260 },
+                  children: [
+                    new Paragraph({
+                      spacing: { after: 100 },
+                      children: [
+                        new TextRun({
+                          text: `${part2.code}  ·  SECCIÓN INDEPENDIENTE DEL MANUAL FUNCIONAL`,
+                          bold: true,
+                          color: '93C5FD',
+                          size: 19,
+                          font: FONT_FAMILY,
+                        }),
+                      ],
+                    }),
+                    new Paragraph({
+                      spacing: { after: 140 },
+                      children: [
+                        new TextRun({
+                          text: part2.title,
+                          bold: true,
+                          color: HEX.white,
+                          size: 36,
+                          font: FONT_FAMILY,
+                        }),
+                      ],
+                    }),
+                    new Paragraph({
+                      spacing: { after: 0 },
+                      children: [
+                        new TextRun({
+                          text: part2.description,
+                          color: 'E2E8F0',
+                          size: 20,
+                          font: FONT_FAMILY,
+                        }),
+                      ],
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        })
+      );
+      children.push(new Paragraph({ spacing: { after: 220 }, text: '' }));
+      children.push(
+        ...buildCalloutBlock({
+          tone: 'info',
+          title: 'Contenido de este apartado independiente',
+          body: 'Apartado 07 (Anexo A): Principios de Diseño Visual y Experiencia de Usuario (UI / UX). Apartado 08 (Anexo B): Buenas Prácticas de Desarrollo, Arquitectura e Ingeniería de Calidad.',
+        })
+      );
+    }
+
+    children.push(
+      new Paragraph({
+        children: [new PageBreak()],
+      })
+    );
+
+    const partMeta = MANUAL_PARTS[chapter.part];
+    const headerFill = chapter.part === 'design-engineering' ? HEX.navyMid : HEX.navy;
+    const unitLabel = chapter.part === 'design-engineering' ? 'APARTADO' : 'CAPÍTULO';
+
+    // Chapter header banner
+    children.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: {
+          top: { style: BorderStyle.NONE, size: 0, color: headerFill },
+          bottom: { style: BorderStyle.SINGLE, size: 12, color: HEX.accent },
+          left: { style: BorderStyle.NONE, size: 0, color: headerFill },
+          right: { style: BorderStyle.NONE, size: 0, color: headerFill },
+        },
+        rows: [
+          new TableRow({
+            children: [
+              new TableCell({
+                shading: { fill: headerFill, type: ShadingType.CLEAR },
+                margins: { top: 140, bottom: 140, left: 180, right: 180 },
+                children: [
+                  new Paragraph({
+                    spacing: { after: 50 },
+                    children: [
+                      new TextRun({
+                        text: `${partMeta.code}  ·  ${unitLabel} ${chapter.number}  ·  ${chapter.audience.toUpperCase()}`,
+                        bold: true,
+                        color: '93C5FD',
+                        size: 16,
+                        font: FONT_FAMILY,
+                      }),
+                    ],
+                  }),
+                  new Paragraph({
+                    heading: HeadingLevel.HEADING_1,
+                    spacing: { after: 0 },
+                    children: [
+                      new TextRun({
+                        text: chapter.title,
+                        bold: true,
+                        color: HEX.white,
+                        size: 28,
+                        font: FONT_FAMILY,
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      })
+    );
+
+    children.push(
+      new Paragraph({
+        spacing: { before: 120, after: 160 },
+        children: [
+          new TextRun({
+            text: chapter.summary,
+            italics: true,
+            color: HEX.muted,
+            size: 19,
+            font: FONT_FAMILY,
+          }),
+        ],
+      })
+    );
+
+    for (const sub of chapter.subsections) {
+      children.push(
+        new Paragraph({
+          heading: HeadingLevel.HEADING_2,
+          spacing: { before: 180, after: 90 },
+          border: {
+            bottom: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+          },
+          children: [
+            new TextRun({
+              text: sub.title,
+              bold: true,
+              color: HEX.accent,
+              size: 23,
+              font: FONT_FAMILY,
+            }),
+          ],
+        })
+      );
+
+      if (sub.paragraphs) {
+        for (const p of sub.paragraphs) {
+          children.push(
+            new Paragraph({
+              spacing: { after: 110, line: 276 },
+              children: [
+                new TextRun({
+                  text: p,
+                  color: HEX.ink,
+                  size: 20,
+                  font: FONT_FAMILY,
+                }),
+              ],
+            })
+          );
+        }
+      }
+
+      if (sub.bullets && sub.bullets.length > 0) {
+        for (const bullet of sub.bullets) {
+          const runs: TextRun[] = [];
+          if (bullet.lead) {
+            runs.push(
+              new TextRun({
+                text: `${bullet.lead} `,
+                bold: true,
+                color: HEX.navy,
+                size: 19,
+                font: FONT_FAMILY,
+              })
+            );
+          }
+          runs.push(
+            new TextRun({
+              text: bullet.text,
+              color: HEX.ink,
+              size: 19,
+              font: FONT_FAMILY,
+            })
+          );
+
+          children.push(
+            new Paragraph({
+              bullet: { level: 0 },
+              spacing: { after: 75, line: 265 },
+              children: runs,
+            })
+          );
+        }
+      }
+
+      if (sub.diagramId) {
+        const meta = MANUAL_DIAGRAM_META[sub.diagramId];
+        const diagramGraphic = renderExecutiveDiagramToPng(sub.diagramId);
+        children.push(
+          ...buildGraphicBlock(diagramGraphic, meta.figureCode, meta.title, meta.caption, 600)
+        );
+      }
+
+      if (sub.table) {
+        children.push(...buildTableBlock(sub.table));
+      }
+
+      if (sub.callout) {
+        children.push(...buildCalloutBlock(sub.callout));
+      }
+
+      if (sub.figure) {
+        const screenshot = imageMap.get(sub.figure.src);
+        if (screenshot) {
+          children.push(
+            ...buildGraphicBlock(
+              screenshot,
+              sub.figure.figureNumber,
+              sub.figure.title,
+              `${sub.figure.caption} (${sub.figure.moduleTag})`,
+              600
+            )
+          );
+        }
+      }
+    }
+  }
+
+  const doc = new Document({
+    creator: 'TÓTAL REPORT®',
+    title: MANUAL_METADATA.documentTitle,
+    description: MANUAL_METADATA.documentSubtitle,
+    styles: {
+      default: {
+        document: {
+          run: {
+            font: FONT_FAMILY,
+            size: 20,
+            color: HEX.ink,
+          },
+        },
+      },
+    },
+    sections: [
+      {
+        properties: {
+          titlePage: true,
+          page: {
+            margin: {
+              top: 1080,
+              right: 1080,
+              bottom: 1080,
+              left: 1080,
+            },
+          },
+        },
+        headers: {
+          default: new Header({
+            children: [
+              new Paragraph({
+                border: {
+                  bottom: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+                },
+                spacing: { after: 80 },
+                children: [
+                  new TextRun({
+                    text: `TÓTAL REPORT® · ${MANUAL_METADATA.documentTitle}`,
+                    bold: true,
+                    color: HEX.navy,
+                    size: 15,
+                    font: FONT_FAMILY,
+                  }),
+                  new TextRun({
+                    text: `   |   ${MANUAL_METADATA.version}`,
+                    color: HEX.subtle,
+                    size: 16,
+                    font: FONT_FAMILY,
+                  }),
+                ],
+              }),
+            ],
+          }),
+        },
+        footers: {
+          default: new Footer({
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                border: {
+                  top: { style: BorderStyle.SINGLE, size: 4, color: HEX.borderSoft },
+                },
+                spacing: { before: 80 },
+                children: [
+                  new TextRun({
+                    text: `Documento Corporativo · ${MANUAL_METADATA.editionDate}   ·   Página `,
+                    color: HEX.subtle,
+                    size: 16,
+                    font: FONT_FAMILY,
+                  }),
+                  new TextRun({
+                    children: [PageNumber.CURRENT],
+                    bold: true,
+                    color: HEX.navy,
+                    size: 16,
+                    font: FONT_FAMILY,
+                  }),
+                  new TextRun({
+                    text: ' de ',
+                    color: HEX.subtle,
+                    size: 16,
+                    font: FONT_FAMILY,
+                  }),
+                  new TextRun({
+                    children: [PageNumber.TOTAL_PAGES],
+                    bold: true,
+                    color: HEX.navy,
+                    size: 16,
+                    font: FONT_FAMILY,
+                  }),
+                ],
+              }),
+            ],
+          }),
+        },
+        children,
       },
     ],
   });
@@ -336,9 +863,9 @@ export async function generateAndDownloadWordManual(): Promise<void> {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'Manual_Configurador_Salidas_Total_Report.docx';
+  a.download = 'Manual_Funcional_Total_Report.docx';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

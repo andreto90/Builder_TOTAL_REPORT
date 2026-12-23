@@ -86,7 +86,8 @@ export type ActiveModuleView =
   | 'associations'
   | 'governance'
   | 'totalia'
-  | 'simulator';
+  | 'simulator'
+  | 'help';
 
 function getNowDate(): string {
   const d = new Date();
